@@ -6054,24 +6054,28 @@ let sessTimer = null;
 const sessSoon = () => { clearTimeout(sessTimer); sessTimer = setTimeout(sessSave, 400); };
 for (const ev of ['input', 'change', 'click']) document.addEventListener(ev, sessSoon, true);
 try {
+  const asObj = x => !!x && typeof x === 'object' && !Array.isArray(x);
   const saved = JSON.parse(localStorage.getItem(sessKey) || 'null');
-  if (saved) {
+  if (asObj(saved)) {
+    const v = asObj(saved.v) ? saved.v : {};
+    const t = asObj(saved.t) ? saved.t : {};
+    const decks = asObj(saved.decks) ? saved.decks : {};
     for (const id of ['xfader','xfcurve','master','cuemix','cuevol','cueout','smp-gain','smp-pitch','mic-gain','mic-low','mic-high']) {
-      if (saved.v[id] == null) continue;
+      if (v[id] == null) continue;
       const el = document.getElementById(id);
-      el.value = saved.v[id];
+      el.value = v[id];
       el.dispatchEvent(new Event(el.tagName === 'SELECT' ? 'change' : 'input'));
     }
     const loopEl = document.getElementById('smp-loop');
-    if (saved.v['smp-loop'] != null) loopEl.checked = !!saved.v['smp-loop'];
+    if (v['smp-loop'] != null) loopEl.checked = !!v['smp-loop'];
     // Toggles: replay a click only on mismatch, so the backing flags
     // flip through the real handlers instead of stale classes.
     for (const id of ['xfrev','qtz','mono','splitcue']) {
       const el = document.getElementById(id);
-      if (saved.t[id] != null && el.classList.contains('on') !== !!saved.t[id]) el.click();
+      if (t[id] != null && el.classList.contains('on') !== !!t[id]) el.click();
     }
     for (const [k, d] of Object.entries({ a: deckA, b: deckB })) {
-      const s2 = saved.decks[k];
+      const s2 = decks[k];
       if (!s2) continue;
       const q = sessDeckQ(d.el);
       const setV = (sel, v2) => {
