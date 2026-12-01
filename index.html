@@ -3818,7 +3818,16 @@ const SETLOG_KEY = 'acro-setlog';
 const setLog = (() => {
   try {
     const raw = JSON.parse(localStorage.getItem(SETLOG_KEY) || '[]');
-    return Array.isArray(raw) ? raw.map(e => ({ ...e, at: new Date(e.at) })) : [];
+    if (!Array.isArray(raw)) return [];
+    const clean = [];
+    for (const e of raw) {
+      try {
+        if (!e || typeof e !== 'object') continue;
+        const at = new Date(e.at);
+        if (!Number.isNaN(at.getTime())) clean.push({ ...e, at });
+      } catch (_) {}
+    }
+    return clean;
   } catch (_) { return []; }
 })();
 function setLogPush(e) {

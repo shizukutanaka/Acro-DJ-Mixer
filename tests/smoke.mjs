@@ -22,12 +22,25 @@ page.on('pageerror', e => errs.push(e.message));
 // The app persists mixer state to localStorage — a prior run's
 // leftovers (channel assign, xf curve, fader position) would seed
 // this run's assertions. Reset before the app's own scripts read it.
-await page.addInitScript(() => localStorage.clear());
+await page.addInitScript(() => {
+  localStorage.clear();
+  localStorage.setItem('acro-setlog', JSON.stringify([
+    { name: 'seed-valid-a.wav', deck: 'a', at: '2024-01-02T03:04:05.000Z' },
+    null,
+    'wrong-shape',
+    { name: 'seed-valid-b.wav', deck: 'b', at: '2024-01-02T04:05:06.000Z' },
+  ]));
+});
 await page.goto(URL_ + '?v=' + Date.now());
 await page.waitForTimeout(800);
 
 const r = await page.evaluate(async () => {
   const out = {};
+  out.setLogDropsWrongShapes = setLog.length === 2 &&
+    setLog[0].name === 'seed-valid-a.wav' && setLog[0].deck === 'a' &&
+    setLog[0].at instanceof Date && setLog[0].at.toISOString() === '2024-01-02T03:04:05.000Z' &&
+    setLog[1].name === 'seed-valid-b.wav' && setLog[1].deck === 'b' &&
+    setLog[1].at instanceof Date && setLog[1].at.toISOString() === '2024-01-02T04:05:06.000Z';
   // First-run quickstart bar (ADR-0425): fresh profile (localStorage
   // cleared above) must show it; the Got-it button retires it.
   out.qsShown = !document.getElementById('quickstart').hidden;
