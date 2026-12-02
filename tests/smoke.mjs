@@ -30,6 +30,13 @@ await page.addInitScript(() => {
     'wrong-shape',
     { name: 'seed-valid-b.wav', deck: 'b', at: '2024-01-02T04:05:06.000Z' },
   ]));
+  localStorage.setItem('acro-session', JSON.stringify({
+    t: { splitcue: true },
+    decks: {
+      a: { gain: '0.73' },
+      b: { fader: '0.62' },
+    },
+  }));
 });
 await page.goto(URL_ + '?v=' + Date.now());
 await page.waitForTimeout(800);
@@ -41,6 +48,8 @@ const r = await page.evaluate(async () => {
     setLog[0].at instanceof Date && setLog[0].at.toISOString() === '2024-01-02T03:04:05.000Z' &&
     setLog[1].name === 'seed-valid-b.wav' && setLog[1].deck === 'b' &&
     setLog[1].at instanceof Date && setLog[1].at.toISOString() === '2024-01-02T04:05:06.000Z';
+  out.sessionSectionGuard = document.getElementById('splitcue').classList.contains('on') &&
+    deckA.gainEl.value === '0.73' && deckB.faderEl.value === '0.62';
   // First-run quickstart bar (ADR-0425): fresh profile (localStorage
   // cleared above) must show it; the Got-it button retires it.
   out.qsShown = !document.getElementById('quickstart').hidden;
