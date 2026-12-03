@@ -24,6 +24,7 @@ page.on('pageerror', e => errs.push(e.message));
 // this run's assertions. Reset before the app's own scripts read it.
 await page.addInitScript(() => {
   localStorage.clear();
+  localStorage.setItem('acro-stats', '{"loads":"7","plays":-2,"loops":2.5,"autos":3}');
   localStorage.setItem('acro-setlog', JSON.stringify([
     { name: 'seed-valid-a.wav', deck: 'a', at: '2024-01-02T03:04:05.000Z' },
     null,
@@ -43,6 +44,8 @@ await page.waitForTimeout(800);
 
 const r = await page.evaluate(async () => {
   const out = {};
+  out.statsShapeGuard = stats.loads === 7 && stats.plays === 0 &&
+    stats.loops === 2 && stats.autos === 3 && stats.recs === 0;
   out.setLogDropsWrongShapes = setLog.length === 2 &&
     setLog[0].name === 'seed-valid-a.wav' && setLog[0].deck === 'a' &&
     setLog[0].at instanceof Date && setLog[0].at.toISOString() === '2024-01-02T03:04:05.000Z' &&
