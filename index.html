@@ -5999,7 +5999,17 @@ requestAnimationFrame(tick);
 // nothing ever leaves the browser (same doctrine as everything else
 // here). Hover the footer to read them.
 const statsKey = 'acro-stats';
-const stats = (() => { try { return JSON.parse(localStorage.getItem(statsKey)) || {}; } catch (_) { return {}; } })();
+const stats = (() => {
+  try {
+    const saved = JSON.parse(localStorage.getItem(statsKey)) || {};
+    const obj = !!saved && typeof saved === 'object' && !Array.isArray(saved) ? saved : {};
+    for (const k of ['loads', 'plays', 'loops', 'autos', 'recs']) {
+      const v = typeof obj[k] === 'number' ? obj[k] : typeof obj[k] === 'string' ? Number(obj[k]) : NaN;
+      obj[k] = Number.isFinite(v) ? Math.max(0, Math.floor(v)) : 0;
+    }
+    return obj;
+  } catch (_) { return {}; }
+})();
 function statPaint() {
   const f = document.querySelector('footer');
   if (f) f.title = 'local counters — loads ' + (stats.loads || 0)
