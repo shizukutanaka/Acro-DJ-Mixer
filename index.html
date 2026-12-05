@@ -3823,11 +3823,13 @@ const setLog = (() => {
     for (const e of raw) {
       try {
         if (!e || typeof e !== 'object') continue;
+        if (typeof e.name !== 'string') continue;
+        if (e.deck !== 'a' && e.deck !== 'b') continue;
         const at = new Date(e.at);
         if (!Number.isNaN(at.getTime())) clean.push({ ...e, at });
       } catch (_) {}
     }
-    return clean;
+    return clean.slice(-2000);
   } catch (_) { return []; }
 })();
 function setLogPush(e) {

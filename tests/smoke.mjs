@@ -29,6 +29,8 @@ await page.addInitScript(() => {
     { name: 'seed-valid-a.wav', deck: 'a', at: '2024-01-02T03:04:05.000Z' },
     null,
     'wrong-shape',
+    { name: 123, deck: 'a', at: '2024-01-02T03:34:05.000Z' },
+    { name: 'seed-wrong-deck.wav', deck: 'zzz', at: '2024-01-02T03:44:05.000Z' },
     { name: 'seed-valid-b.wav', deck: 'b', at: '2024-01-02T04:05:06.000Z' },
   ]));
   localStorage.setItem('acro-session', JSON.stringify({
