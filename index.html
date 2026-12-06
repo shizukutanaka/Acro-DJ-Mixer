@@ -5036,6 +5036,7 @@ libImpFile.addEventListener('change', async () => {
   let data;
   try { data = JSON.parse(await f.text()); } catch { deckA.status('import: not a library file'); return; }
   if (!Array.isArray(data)) { deckA.status('import: not a library file'); return; }
+  if (data.length > 2000) { deckA.status('import: too many records (2000 max)'); return; }
   const rows = (await Library.all()).filter(t => !t.deleted_at && t.pad == null);
   let n = 0;
   for (const e of data) {

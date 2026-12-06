@@ -556,6 +556,36 @@ const r = await page.evaluate(async () => {
   out.importKeyRoundTrip = !!(kA && kA.num === 8 && kA.letter === 'A' && kA.name === 'Am'
     && recB && recB.key !== '8A' && recB.bpm === 126
     && kC && kC.num === 9 && kC.letter === 'A' && kC.name === 'Em');   // 'X' ignored, name derived (ADR-0417)
+
+  // Library import is capped like the setlog (2,000 records): exactly
+  // 2,000 still imports, 2,001 is rejected with an explicit status and
+  // writes nothing.
+  const atCapRows = Array.from({ length: 2000 }, (_, i) => ({ name: 'missing-' + i + '.wav', size: i + 1000 }));
+  atCapRows[0] = { name: 'impA.wav', size: 16, bpm: 125 };
+  const atCapDt = new DataTransfer();
+  atCapDt.items.add(new File([JSON.stringify(atCapRows)], 'lib-at-cap.json', { type: 'application/json' }));
+  libImpFile.files = atCapDt.files;
+  libImpFile.dispatchEvent(new Event('change'));
+  for (let i = 0; i < 20; i++) {
+    await new Promise(r => setTimeout(r, 100));
+    recA = (await Library.all()).find(t => t.id === impA);
+    if (recA && recA.bpm === 125) break;
+  }
+  out.importAtCap = !!(recA && recA.bpm === 125);
+
+  const overCapRows = Array.from({ length: 2001 }, (_, i) => ({ name: 'missing-over-' + i + '.wav', size: i + 1000 }));
+  overCapRows[0] = { name: 'impA.wav', size: 16, bpm: 130 };
+  const overCapDt = new DataTransfer();
+  overCapDt.items.add(new File([JSON.stringify(overCapRows)], 'lib-over-cap.json', { type: 'application/json' }));
+  libImpFile.files = overCapDt.files;
+  libImpFile.dispatchEvent(new Event('change'));
+  for (let i = 0; i < 20; i++) {
+    await new Promise(r => setTimeout(r, 100));
+    recA = (await Library.all()).find(t => t.id === impA);
+    if ((recA && recA.bpm === 130) || deckA.statusEl.textContent.includes('too many')) break;
+  }
+  out.importOverCapRejected = !!(recA && recA.bpm === 125 &&
+    deckA.statusEl.textContent.includes('too many') && deckA.statusEl.textContent.includes('2000'));
   await Library.remove(impA); await Library.remove(impB); await Library.remove(impC);
 
 
