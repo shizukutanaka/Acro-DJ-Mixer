@@ -557,6 +557,57 @@ const r = await page.evaluate(async () => {
     && recB && recB.key !== '8A' && recB.bpm === 126
     && kC && kC.num === 9 && kC.letter === 'A' && kC.name === 'Em');   // 'X' ignored, name derived (ADR-0417)
 
+  const domainTag = Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+  const domainBytes = seed => {
+    const b = new Uint8Array(64);
+    for (let i = 0; i < b.length; i++) b[i] = (i * 37 + seed) % 251;
+    return b;
+  };
+  const badDomainName = 'imp-domain-bad-' + domainTag + '.wav';
+  const goodDomainName = 'imp-domain-good-' + domainTag + '.wav';
+  const impBadDomain = await Library.addFromFile(new File([domainBytes(3)], badDomainName));
+  const impGoodDomain = await Library.addFromFile(new File([domainBytes(7)], goodDomainName));
+  const hugeCues = Array.from({ length: 100004 }, (_, i) => {
+    if (i < 8) return ['x', { bad: 1 }, -2, 1.5, null, 0.1, { bad: 2 }, 'z'][i];
+    return i;
+  });
+  const domainRows = [
+    {
+      name: badDomainName, size: 64,
+      bpm: -50, gain: 99, duration: -3, beatOff: -2, cueIn: -7,
+      stem: 'bogus-mode', cues: hugeCues,
+      loop: ['a', 'b'], mem1: [9, 1], mem2: [1, 2, 3, 4, 5],
+    },
+    { name: goodDomainName, size: 64, bpm: 124, gain: 0.5, cues: [1.5, null], loop: [1, 2], stem: 'voc' },
+  ];
+  const domainDt = new DataTransfer();
+  domainDt.items.add(new File([JSON.stringify(domainRows)], 'lib-domain.json', { type: 'application/json' }));
+  libImpFile.files = domainDt.files;
+  libImpFile.dispatchEvent(new Event('change'));
+  for (let i = 0; i < 40; i++) {
+    await new Promise(r => setTimeout(r, 100));
+    if (deckA.statusEl.textContent === 'imported 2 records') break;
+  }
+  const domainRowsNow = await Library.all();
+  const recBadDomain = domainRowsNow.find(t => t.id === impBadDomain);
+  const recGoodDomain = domainRowsNow.find(t => t.id === impGoodDomain);
+  const badCuesOk = !!(recBadDomain && Array.isArray(recBadDomain.cues) && recBadDomain.cues.length === 8 &&
+    recBadDomain.cues.every(c => c === null || (typeof c === 'number' && Number.isFinite(c))) &&
+    recBadDomain.cues[0] === null && recBadDomain.cues[1] === null && recBadDomain.cues[2] === -2 &&
+    recBadDomain.cues[3] === 1.5 && recBadDomain.cues[4] === null && recBadDomain.cues[5] === 0.1 &&
+    recBadDomain.cues[6] === null && recBadDomain.cues[7] === null);
+  out.importDomainDropsBad = !!(recBadDomain && badCuesOk &&
+    recBadDomain.bpm === undefined && recBadDomain.gain === undefined &&
+    recBadDomain.duration === undefined && recBadDomain.beatOff === undefined &&
+    recBadDomain.cueIn === undefined && recBadDomain.stem === undefined &&
+    recBadDomain.loop === undefined && recBadDomain.mem1 === undefined && recBadDomain.mem2 === undefined);
+  out.importDomainKeepsGood = !!(recGoodDomain && recGoodDomain.bpm === 124 && recGoodDomain.gain === 0.5 &&
+    Array.isArray(recGoodDomain.cues) && recGoodDomain.cues.length === 2 &&
+    recGoodDomain.cues[0] === 1.5 && recGoodDomain.cues[1] === null &&
+    Array.isArray(recGoodDomain.loop) && recGoodDomain.loop.length === 2 &&
+    recGoodDomain.loop[0] === 1 && recGoodDomain.loop[1] === 2 && recGoodDomain.stem === 'voc');
+  await Library.remove(impBadDomain); await Library.remove(impGoodDomain);
+
   // Library import is capped like the setlog (2,000 records): exactly
   // 2,000 still imports, 2,001 is rejected with an explicit status and
   // writes nothing.
