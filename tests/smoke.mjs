@@ -588,6 +588,92 @@ const r = await page.evaluate(async () => {
     deckA.statusEl.textContent.includes('too many') && deckA.statusEl.textContent.includes('2000'));
   await Library.remove(impA); await Library.remove(impB); await Library.remove(impC);
 
+  const clickTrack = (shift, scale = 1) => {
+    const sr = 44100, len = sr * 9;
+    const b = ctx.createBuffer(1, len, sr);
+    const d = b.getChannelData(0);
+    for (let n = 0; n < 17; n++) {
+      const start = Math.round((n * 0.5 + shift) * sr);
+      for (let i = 0; i < 900 && start + i < len; i++) {
+        const t = i / sr;
+        d[start + i] += Math.cos(2 * Math.PI * 100 * t) * Math.exp(-t * 130) * 0.8 * scale;
+      }
+    }
+    return b;
+  };
+  const clickAligned = clickTrack(0);
+  const clickLate = clickTrack(0.005);
+  const mkGatePlan = toBuf => ({
+    duration: 4, curve: 'smooth',
+    from: { buffer: clickAligned, grid: { bpm: 120, beatOff: 0 }, start: 4, rate: 1 },
+    to: { buffer: toBuf, grid: { bpm: 120, beatOff: 0 }, start: 0, rate: 1 },
+  });
+  const alignedPlan = mkGatePlan(clickAligned);
+  const alignedVerdict = measureTransitionRender(await renderTransitionForGate(alignedPlan), alignedPlan);
+  const latePlan = mkGatePlan(clickLate);
+  const lateVerdict = measureTransitionRender(await renderTransitionForGate(latePlan), latePlan);
+  out.transitionGateMeasures = alignedVerdict.measured && alignedVerdict.pass &&
+    alignedVerdict.offsetMs != null && Math.abs(alignedVerdict.offsetMs) <= 2;
+  out.transitionGateRejects = lateVerdict.measured && !lateVerdict.pass &&
+    lateVerdict.offsetMs != null && lateVerdict.offsetMs > 2;
+  const silentClick = ctx.createBuffer(1, 44100 * 9, 44100);
+  const silentPlan = mkGatePlan(silentClick);
+  const silentVerdict = measureTransitionRender(await renderTransitionForGate(silentPlan), silentPlan);
+  out.transitionGateNoGuess = !silentVerdict.measured && silentVerdict.pass &&
+    silentVerdict.offsetMs === null && silentVerdict.confidence === 0;
+
+  const gateKey = { num: 8, letter: 'A', name: 'Am' };
+  const gateRows = [
+    { id: 9101, bpm: 120, key: gateKey },
+    { id: 9102, bpm: 120, key: gateKey },
+    { id: 9103, bpm: 120, key: gateKey },
+  ];
+  const gatePlaying = { libId: 9101, key: gateKey, grid: { bpm: 120 }, tempoRange: 0.16, st: 0 };
+  const replanned = autoMixPick(gateRows, gatePlaying, 9999, new Set([9102]));
+  out.transitionReplanSkips = !!(replanned.pick && replanned.pick.id === 9103);
+
+  for (const row of await Library.all())
+    if (!row.deleted_at && row.pad == null) await Library.remove(row.id);
+  const clickCurrent = clickTrack(0, 0.9);
+  const gateFile = (buf, name) => new File([bufToWav(buf)], name, { type: 'audio/wav' });
+  const gateGoodId = await Library.addFromFile(gateFile(clickAligned, 'gate-good.wav'), 9);
+  const gateBadId = await Library.addFromFile(gateFile(clickLate, 'gate-bad.wav'), 9);
+  const gateCurrentId = await Library.addFromFile(gateFile(clickCurrent, 'gate-current.wav'), 9);
+  await Library._mutate(async () => {
+    for (const [id, stamp] of [[gateGoodId, 1000], [gateBadId, 2000], [gateCurrentId, 3000]]) {
+      const rec = await Library.get(id);
+      rec.bpm = 120;
+      rec.beatOff = 0;
+      rec.key = gateKey;
+      rec.plays = 0;
+      rec.updated_at = stamp;
+      await Library.put(rec);
+    }
+  });
+  const gateOrder = (await Library.all()).filter(t => !t.deleted_at && t.pad == null)
+    .sort((a, b) => b.updated_at - a.updated_at).map(t => t.id);
+  autoMix.len = 8;
+  xfcurve.value = 'smooth';
+  deckA.eject();
+  deckA.tempoRange = 0.16;
+  const gatePlayingLive = {
+    libId: gateCurrentId,
+    buffer: clickCurrent,
+    grid: { bpm: 120, beatOff: 0 },
+    rate: 1,
+    tempoRange: 0.16,
+    key: gateKey,
+    st: 0,
+    _endAt: 9,
+  };
+  const gateLoaded = gateOrder.length === 3 && gateOrder[0] === gateCurrentId &&
+    gateOrder[1] === gateBadId && gateOrder[2] === gateGoodId
+    ? await autoNext(deckA, gatePlayingLive) : false;
+  const gateStatus = deckA.statusEl.textContent;
+  out.transitionClosedLoop = gateLoaded === true && deckA.libId === gateGoodId &&
+    !!deckA.buffer && gateStatus.includes('Auto-load: gate-good.wav') && gateStatus.includes('gate');
+  deckA.eject();
+  await Library.remove(gateGoodId); await Library.remove(gateBadId); await Library.remove(gateCurrentId);
 
   return out;
 });
