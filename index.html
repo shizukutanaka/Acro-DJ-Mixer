@@ -1543,9 +1543,11 @@ class Deck {
     const live = () => seq === this._loadSeq;
     try {
       const ac = audio();
-      const data = await fileObj.arrayBuffer();
+      const carried = meta && meta.decodedBuffer && typeof meta.decodedBuffer.getChannelData === 'function'
+        ? meta.decodedBuffer : null;
+      const data = carried ? null : await fileObj.arrayBuffer();
       if (!live()) return;
-      const buf = await ac.decodeAudioData(data);
+      const buf = carried || await ac.decodeAudioData(data);
       if (!live()) return;
       stat('loads');
       await this.ensureNodes();
@@ -3562,9 +3564,10 @@ function estimateKey(d) {
 // 'fit' highlight), then first unplayed, then a played fit, then any
 // played row — a set shouldn't repeat a track while fresh rows
 // remain (ADR-0174). Returns { pick, reason } — pick may be null.
-function autoMixPick(rows, playing, vacatedId) {
+function autoMixPick(rows, playing, vacatedId, excludedIds) {
   const cur = rows.findIndex(t => t.id === playing.libId);
   const taken = new Set([playing.libId, vacatedId]);
+  if (excludedIds) for (const id of excludedIds) taken.add(id);
   const eff = playing.key
     ? { num: ((playing.key.num - 1 + 7 * (playing.st || 0)) % 12 + 12) % 12 + 1,
         letter: playing.key.letter }
@@ -3780,7 +3783,7 @@ const Library = {
       }
     });
   },
-  async loadInto(deck, id) {
+  async loadInto(deck, id, extraMeta) {
     // Reads ride the write chain too: a tagLib queued but not yet
     // applied (a cue set on one deck an instant before the row is
     // loaded into the other) must not hand back the pre-write record.
@@ -3797,7 +3800,11 @@ const Library = {
     // stem rides along like cueIn/cues/loop: ADR-0222 saves it on the
     // record but loadInto never forwarded it, so a library-loaded deck
     // always came back Full even after splitting a track once.
-    deck.load(rec.blob, { libId: rec.id, bpm: rec.bpm, beatOff: rec.beatOff, key: rec.key, cues: rec.cues, cueIn: rec.cueIn, loop: rec.loop, mem1: rec.mem1, mem2: rec.mem2, stem: rec.stem, gain: rec.gain });
+    return deck.load(rec.blob, Object.assign({
+      libId: rec.id, bpm: rec.bpm, beatOff: rec.beatOff, key: rec.key,
+      cues: rec.cues, cueIn: rec.cueIn, loop: rec.loop, mem1: rec.mem1,
+      mem2: rec.mem2, stem: rec.stem, gain: rec.gain,
+    }, extraMeta || {}));
   },
 };
 
@@ -4049,10 +4056,9 @@ document.getElementById('xfrev').addEventListener('click', e => {
 // a deck to the A side, the B side, or Thru — bypassing the fader
 // entirely. ensureNodes seeds xfGain from this too, so the law can't
 // drift between node creation and fader movement.
-function xfGainFor(sel) {
-  const x = xfPos();
+function xfGains(x, curve) {
   let ga, gb;
-  if (xfcurve.value === 'cut') {
+  if (curve === 'cut') {
     // Scratch curve: each side reaches full level within 10% of travel,
     // so chops/transforms hit instantly; the middle sums both at full.
     ga = Math.min(1, (1 - x) / 0.1);
@@ -4062,6 +4068,10 @@ function xfGainFor(sel) {
     ga = Math.cos(x * Math.PI / 2);
     gb = Math.sin(x * Math.PI / 2);
   }
+  return [ga, gb];
+}
+function xfGainFor(sel) {
+  const [ga, gb] = xfGains(xfPos(), xfcurve.value);
   return sel === 'a' ? ga : sel === 'b' ? gb : 1;
 }
 function applyCrossfade() {
@@ -4108,6 +4118,203 @@ xfcurve.addEventListener('change', applyCrossfade);
 // fade cancels it and leaves the xfader where it is.
 const autoMix = { on: false, fade: null, len: 8 };   // len = fade length in beats (shift+Auto = 32)
 const autoBtn = document.getElementById('automix');
+const TRANSITION_GATE_MAX_OFFSET = 0.002;
+
+function plannedFadeAt(d, len, beat) {
+  const dEnd = d._endAt || d.buffer.duration;
+  if (d.grid) {
+    const bar = 4 * beat;
+    const raw = dEnd - 2 * len * beat;
+    return Math.max(0, Math.min(dEnd,
+      d.grid.beatOff + Math.round((raw - d.grid.beatOff) / bar) * bar));
+  }
+  return dEnd - 2 * len * beat;
+}
+
+function transitionGatePlan(fromDeck, toBuffer, toGrid, tempoRange, len, curve) {
+  if (!fromDeck.buffer || !fromDeck.grid || !toBuffer || !toGrid) return null;
+  const beat = 60 / fromDeck.grid.bpm;
+  const fadeAt = plannedFadeAt(fromDeck, len, beat);
+  if (!Number.isFinite(fadeAt) || fadeAt < 0) return null;
+  const needRate = (fromDeck.grid.bpm * fromDeck.rate) / toGrid.bpm;
+  const toRate = Math.min(Math.max(needRate, 1 - tempoRange), 1 + tempoRange);
+  return {
+    duration: len * beat,
+    curve,
+    from: { buffer: fromDeck.buffer, grid: fromDeck.grid, start: fadeAt, rate: fromDeck.rate },
+    to: { buffer: toBuffer, grid: toGrid, start: toGrid.beatOff || 0, rate: toRate },
+  };
+}
+
+async function renderTransitionForGate(plan) {
+  const sr = 44100;
+  const frames = Math.max(1, Math.ceil(plan.duration * sr));
+  const off = new OfflineAudioContext(2, frames, sr);
+  const steps = Math.max(16, Math.ceil(plan.duration / 0.02));
+  for (const side of ['from', 'to']) {
+    const p = plan[side];
+    const src = off.createBufferSource();
+    src.buffer = p.buffer;
+    src.playbackRate.value = p.rate;
+    const g = off.createGain();
+    for (let i = 0; i <= steps; i++) {
+      const x = i / steps;
+      const [ga, gb] = xfGains(x, plan.curve);
+      const v = side === 'from' ? ga : gb;
+      if (i === 0) g.gain.setValueAtTime(v, 0);
+      else g.gain.linearRampToValueAtTime(v, x * plan.duration);
+    }
+    src.connect(g);
+    g.connect(off.destination);
+    src.start(0, Math.min(Math.max(p.start, 0), Math.max(0, p.buffer.duration - 0.001)));
+  }
+  return off.startRendering();
+}
+
+function transitionBeatTimes(plan, side, t0, t1) {
+  const p = plan[side];
+  if (!p.rate || !p.grid || !p.grid.bpm) return [];
+  const beatLen = 60 / p.grid.bpm;
+  const first = p.start + t0 * p.rate;
+  const last = p.start + t1 * p.rate;
+  const n0 = Math.ceil((first - p.grid.beatOff) / beatLen);
+  const n1 = Math.floor((last - p.grid.beatOff) / beatLen);
+  const times = [];
+  for (let n = n0; n <= n1; n++) {
+    const t = (p.grid.beatOff + n * beatLen - p.start) / p.rate;
+    if (t >= t0 && t <= t1) times.push(t);
+  }
+  return times;
+}
+
+function transitionDominance(plan, ratio = 1.5) {
+  let outEnd = 0, inStart = plan.duration;
+  for (let i = 0; i <= 1000; i++) {
+    const x = i / 1000;
+    const [ga, gb] = xfGains(x, plan.curve);
+    if (ga >= gb * ratio) outEnd = x * plan.duration;
+  }
+  for (let i = 0; i <= 1000; i++) {
+    const x = i / 1000;
+    const [ga, gb] = xfGains(x, plan.curve);
+    if (gb >= ga * ratio) { inStart = x * plan.duration; break; }
+  }
+  return { outEnd, inStart };
+}
+
+function transitionFlux(rendered) {
+  const sr = rendered.sampleRate;
+  const mono = new Float32Array(rendered.length);
+  for (let c = 0; c < rendered.numberOfChannels; c++) {
+    const ch = rendered.getChannelData(c);
+    for (let i = 0; i < mono.length; i++) mono[i] += ch[i] / rendered.numberOfChannels;
+  }
+  const hop = Math.max(1, Math.round(sr * 0.00025));
+  const win = Math.max(hop * 4, Math.round(sr * 0.004));
+  const energyAt = end => {
+    let e = 0;
+    for (let i = Math.max(0, end - win); i < end; i++) e += mono[i] * mono[i];
+    return e;
+  };
+  const times = [], flux = [];
+  let prev = energyAt(win);
+  for (let x = win + hop; x < mono.length; x += hop) {
+    const e = energyAt(x);
+    times.push(x / sr);
+    flux.push(Math.max(0, e - prev));
+    prev = e;
+  }
+  return { times, flux };
+}
+
+function transitionResiduals(fluxData, beatTimes) {
+  const positive = fluxData.flux.filter(v => v > 0).sort((a, b) => a - b);
+  if (!positive.length) return { valid: [], total: beatTimes.length };
+  const median = positive[Math.floor(positive.length / 2)];
+  const q90 = positive[Math.floor(positive.length * 0.9)];
+  const floor = Math.max(median * 3, q90 * 0.2, 1e-12);
+  const valid = [];
+  for (const t of beatTimes) {
+    let best = -1, bestV = 0;
+    for (let i = 0; i < fluxData.times.length; i++) {
+      const dt = fluxData.times[i] - t;
+      if (dt < -0.012 || dt > 0.012) continue;
+      if (fluxData.flux[i] > bestV) { bestV = fluxData.flux[i]; best = i; }
+    }
+    if (best < 0 || bestV < floor) continue;
+    const atEdge = Math.abs(fluxData.times[best] - t) > 0.0115;
+    if (!atEdge) valid.push({ residual: fluxData.times[best] - t, strength: bestV / Math.max(median, 1e-12) });
+  }
+  return { valid, total: beatTimes.length };
+}
+
+function medianOf(values) {
+  const a = values.slice().sort((x, y) => x - y);
+  if (!a.length) return null;
+  const m = Math.floor(a.length / 2);
+  return a.length % 2 ? a[m] : (a[m - 1] + a[m]) / 2;
+}
+
+function measureTransitionRender(rendered, plan) {
+  const fluxData = transitionFlux(rendered);
+  const dom = transitionDominance(plan);
+  const summarize = side => {
+    const span = side === 'from' ? [0, dom.outEnd] : [dom.inStart, plan.duration];
+    const times = transitionBeatTimes(plan, side, span[0], span[1]);
+    const r = transitionResiduals(fluxData, times);
+    const residuals = r.valid.map(v => v.residual);
+    return {
+      median: medianOf(residuals),
+      count: r.valid.length,
+      total: r.total,
+      confidence: r.total ? r.valid.length / r.total : 0,
+    };
+  };
+  const from = summarize('from'), to = summarize('to');
+  const measured = from.median != null && to.median != null &&
+    from.count >= 2 && to.count >= 2 && from.confidence >= 0.5 && to.confidence >= 0.5;
+  if (!measured) return { measured: false, pass: true, offsetMs: null, confidence: 0, from, to };
+  const offset = to.median - from.median;
+  return {
+    measured: true,
+    pass: Math.abs(offset) <= TRANSITION_GATE_MAX_OFFSET,
+    offsetMs: offset * 1000,
+    confidence: Math.min(from.confidence, to.confidence),
+    from, to,
+  };
+}
+
+async function gateLibraryTransition(playing, rec, targetDeck) {
+  if (!rec || !rec.blob || !playing.buffer || !playing.grid) {
+    return { measured: false, pass: true, offsetMs: null, confidence: 0, buffer: null };
+  }
+  let buf;
+  try { buf = await audio().decodeAudioData(await rec.blob.arrayBuffer()); }
+  catch (_) { return { measured: false, pass: true, offsetMs: null, confidence: 0, buffer: null }; }
+  let grid = Number.isFinite(rec.bpm) && rec.bpm > 0
+    ? { bpm: rec.bpm, beatOff: Number.isFinite(rec.beatOff) ? Math.min(Math.max(rec.beatOff, 0), buf.duration) : 0 }
+    : null;
+  if (!grid) {
+    try {
+      const res = await analyzeTrack(await monoResample(buf));
+      if (res.bpm && Number.isFinite(res.bpm.bpm) && res.bpm.bpm > 0) {
+        grid = res.bpm;
+        Library.tag(rec.id, { bpm: grid.bpm, beatOff: grid.beatOff }).catch(() => {});
+      }
+    } catch (_) {}
+  }
+  if (!grid) return { measured: false, pass: true, offsetMs: null, confidence: 0, buffer: buf };
+  const plan = transitionGatePlan(playing, buf, grid, targetDeck.tempoRange, autoMix.len, xfcurve.value);
+  if (!plan) return { measured: false, pass: true, offsetMs: null, confidence: 0, buffer: buf };
+  try {
+    const rendered = await renderTransitionForGate(plan);
+    const verdict = measureTransitionRender(rendered, plan);
+    verdict.buffer = buf;
+    return verdict;
+  } catch (_) {
+    return { measured: false, pass: true, offsetMs: null, confidence: 0, buffer: buf };
+  }
+}
 
 // ----- Set recording -----
 // MediaStream tap on the master (same pattern as the cue bus) ->
@@ -4387,16 +4594,7 @@ function autoMixTick() {
     // transitions always start on a downbeat like a human DJ
     // playing a phrase. No grid means no bars, so fall back to the
     // raw remaining-beats threshold.
-    const dEnd = d._endAt || d.buffer.duration;
-    let fadeAt;
-    if (d.grid) {
-      const bar = 4 * beat;
-      const raw = dEnd - 2 * autoMix.len * beat;
-      fadeAt = Math.max(0, Math.min(dEnd,
-        d.grid.beatOff + Math.round((raw - d.grid.beatOff) / bar) * bar));
-    } else {
-      fadeAt = dEnd - 2 * autoMix.len * beat;
-    }
+    const fadeAt = plannedFadeAt(d, autoMix.len, beat);
     // Countdown on the button: beats until the fade fires.
     autoBtn.textContent = 'Auto ' + Math.max(0, Math.ceil((fadeAt - d.pos()) / beat)) + 'b';
     if (d._fadeAt !== fadeAt) { d._fadeAt = fadeAt; d._drawnPos = undefined; }
@@ -4428,11 +4626,26 @@ async function autoNext(vacated, playing) {
   try {
     const rows = (await Library.all()).filter(t => !t.deleted_at && t.pad == null).sort((a, b) => b.updated_at - a.updated_at);
     if (!rows.length) { vacated.status('Library empty — auto-mix stops.'); return false; }
-    const { pick, reason } = autoMixPick(rows, playing, vacated.libId);
-    if (!pick) { vacated.status('No next track available.'); return false; }
-    await Library.loadInto(vacated, pick.id);
-    vacated.status('Auto-load: ' + (pick.name || 'track') + ' — ' + reason);
-    return true;
+    const excluded = new Set();
+    let rejected = 0;
+    for (let attempt = 0; attempt < rows.length; attempt++) {
+      const { pick, reason } = autoMixPick(rows, playing, vacated.libId, excluded);
+      if (!pick) break;
+      const gate = await gateLibraryTransition(playing, pick, vacated);
+      if (gate.measured && !gate.pass) {
+        excluded.add(pick.id);
+        rejected++;
+        vacated.status('Transition gate rejected ' + (pick.name || 'track') +
+          ' — beat offset ' + Math.abs(gate.offsetMs).toFixed(1) + ' ms; replanning.');
+        continue;
+      }
+      await Library.loadInto(vacated, pick.id, gate.buffer ? { decodedBuffer: gate.buffer } : null);
+      vacated.status('Auto-load: ' + (pick.name || 'track') + ' — ' + reason +
+        (gate.measured ? ' · gate ' + Math.abs(gate.offsetMs).toFixed(1) + ' ms' : ''));
+      return true;
+    }
+    vacated.status('No next track available' + (rejected ? ' — ' + rejected + ' rejected by transition gate.' : '.'));
+    return false;
   } catch (err) {
     console.warn('autoNext failed:', err);
     vacated.status('Auto-load failed.');
