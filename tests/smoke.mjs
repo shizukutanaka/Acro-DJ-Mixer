@@ -34,10 +34,20 @@ await page.addInitScript(() => {
     { name: 'seed-valid-b.wav', deck: 'b', at: '2024-01-02T04:05:06.000Z' },
   ]));
   localStorage.setItem('acro-session', JSON.stringify({
+    v: { xfcurve: 'bogus-curve' },
     t: { splitcue: true },
     decks: {
-      a: { gain: '0.73' },
-      b: { fader: '0.62' },
+      a: {
+        gain: '0.73',
+        assign: 'bogus-assign', range: 'bogus-range', fx: 'bogus-fx',
+        fxbeat: 'bogus-fxbeat', fxtap: 'bogus-fxtap', stem: 'bogus-stem',
+        loopbeats: 'bogus-loopbeats',
+      },
+      b: {
+        fader: '0.62',
+        assign: 'thru', range: '0.08', fx: 'flange', fxbeat: '0.5',
+        fxtap: 'post', stem: 'voc', loopbeats: '8',
+      },
     },
   }));
 });
@@ -55,6 +65,48 @@ const r = await page.evaluate(async () => {
     setLog[1].at instanceof Date && setLog[1].at.toISOString() === '2024-01-02T04:05:06.000Z';
   out.sessionSectionGuard = document.getElementById('splitcue').classList.contains('on') &&
     deckA.gainEl.value === '0.73' && deckB.faderEl.value === '0.62';
+  const sessSel = (d, sel) => d.el.querySelector(sel);
+  const sessSelOk = (d, sel, value) => {
+    const el = sessSel(d, sel);
+    return el.value === value && el.selectedIndex >= 0;
+  };
+  out.sessionSelectDropsBad = xfcurve.value === 'smooth' && xfcurve.selectedIndex >= 0 &&
+    sessSelOk(deckA, '[data-act=assign]', 'a') &&
+    sessSelOk(deckA, '[data-act=range]', '0.16') &&
+    sessSelOk(deckA, '[data-act=fx]', 'echo') &&
+    sessSelOk(deckA, '[data-act=fxbeat]', '0.75') &&
+    sessSelOk(deckA, '[data-act=fxtap]', 'pre') &&
+    sessSelOk(deckA, '[data-act=stem]', 'off') &&
+    sessSelOk(deckA, '[data-act=loopbeats]', '4') &&
+    Number.isFinite(deckA.tempoRange) &&
+    deckA.tempoEl.min !== 'NaN' && deckA.tempoEl.max !== 'NaN';
+  out.sessionSelectKeepsGood = sessSelOk(deckB, '[data-act=assign]', 'thru') &&
+    sessSelOk(deckB, '[data-act=range]', '0.08') &&
+    sessSelOk(deckB, '[data-act=fx]', 'flange') &&
+    sessSelOk(deckB, '[data-act=fxbeat]', '0.5') &&
+    sessSelOk(deckB, '[data-act=fxtap]', 'post') &&
+    sessSelOk(deckB, '[data-act=stem]', 'voc') &&
+    sessSelOk(deckB, '[data-act=loopbeats]', '8') &&
+    deckB.tempoRange === 0.08;
+  const sessReset = (el, value) => {
+    el.value = value;
+    el.dispatchEvent(new Event('change'));
+  };
+  sessReset(xfcurve, 'smooth');
+  for (const [sel, value] of [
+    ['[data-act=assign]', 'a'], ['[data-act=range]', '0.16'],
+    ['[data-act=fx]', 'echo'], ['[data-act=fxbeat]', '0.75'],
+    ['[data-act=fxtap]', 'pre'], ['[data-act=stem]', 'off'],
+    ['[data-act=loopbeats]', '4'],
+  ]) sessReset(sessSel(deckA, sel), value);
+  for (const [sel, value] of [
+    ['[data-act=assign]', 'b'], ['[data-act=range]', '0.16'],
+    ['[data-act=fx]', 'echo'], ['[data-act=fxbeat]', '0.75'],
+    ['[data-act=fxtap]', 'pre'], ['[data-act=stem]', 'off'],
+    ['[data-act=loopbeats]', '4'],
+  ]) {
+    sessReset(sessSel(deckB, sel), value);
+  }
   // First-run quickstart bar (ADR-0425): fresh profile (localStorage
   // cleared above) must show it; the Got-it button retires it.
   out.qsShown = !document.getElementById('quickstart').hidden;

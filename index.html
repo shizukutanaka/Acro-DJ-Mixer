@@ -6291,9 +6291,11 @@ try {
     const v = asObj(saved.v) ? saved.v : {};
     const t = asObj(saved.t) ? saved.t : {};
     const decks = asObj(saved.decks) ? saved.decks : {};
+    const selHas = (el, v2) => typeof v2 === 'string' && [...el.options].some(o => o.value === v2);
     for (const id of ['xfader','xfcurve','master','cuemix','cuevol','cueout','smp-gain','smp-pitch','mic-gain','mic-low','mic-high']) {
       if (v[id] == null) continue;
       const el = document.getElementById(id);
+      if (el.tagName === 'SELECT' && !selHas(el, v[id])) continue;
       el.value = v[id];
       el.dispatchEvent(new Event(el.tagName === 'SELECT' ? 'change' : 'input'));
     }
@@ -6314,6 +6316,7 @@ try {
         // throw on the AudioParam write and kill the rest of restore.
         if (v2 == null) return;
         const el = q(sel);
+        if (el.tagName === 'SELECT' && !selHas(el, v2)) return;
         el.value = v2;
         el.dispatchEvent(new Event(el.tagName === 'SELECT' ? 'change' : 'input'));
       };
