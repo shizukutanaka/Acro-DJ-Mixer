@@ -438,6 +438,17 @@ const r = await page.evaluate(async () => {
   out.chokeGroup = p0Lit && choked && smpPadsEl.children[1].classList.contains('on');
   smpSlots[0] = smpSlots[1] = smpSlots[3] = null;
 
+  // Pad labels cap at 6 UTF-16 units but must never split a surrogate
+  // pair: a lone trailing high surrogate is dropped, an exactly-6-unit
+  // pair survives intact (C-001).
+  const label = typeof smpPadLabel === 'function' ? smpPadLabel('12345\u{1F3A7}x') : '';
+  const label6 = typeof smpPadLabel === 'function' ? smpPadLabel('1234\u{1F3A7}') : '';
+  out.padLabelSurrogate = label === '12345' &&
+    label.charCodeAt(label.length - 1) < 0xD800 &&
+    label6 === '1234\u{1F3A7}' && label6.length === 6 &&
+    smpPadLabel('1234567') === '123456' &&
+    smpPadLabel('kick') === 'kick';
+
   // Session persistence: sessSave() serializes the mixer surface into
   // acro-session — a reload restores every control (ADR-0158/0290).
   sessSave();
