@@ -5,7 +5,7 @@
 // Node in the renderer, no navigation away from the app, no new windows.
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
-const { app, BrowserWindow, net, protocol } = require('electron');
+const { app, BrowserWindow, net, protocol, session } = require('electron');
 
 const SCHEME = 'acro';
 const HOST = 'app';
@@ -27,22 +27,28 @@ const isAppUrl = url => {
   }
 };
 
+const isAppFrame = (contents, details, requestingOrigin) => {
+  const sources = [
+    details && details.requestingUrl,
+    details && details.securityOrigin,
+    requestingOrigin,
+    contents && contents.getURL(),
+  ].filter(Boolean);
+  return sources.length > 0 && sources.every(isAppUrl);
+};
+
+const mediaOnlyPermission = (contents, permission, details, requestingOrigin) =>
+  permission === 'media' && isAppFrame(contents, details, requestingOrigin);
+
 app.on('web-contents-created', (_e, contents) => {
   contents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  contents.on('will-attach-webview', e => e.preventDefault());
   const guard = (e, url) => { if (!isAppUrl(url)) e.preventDefault(); };
   contents.on('will-navigate', guard);
   contents.on('will-redirect', guard);
 });
 
-app.whenReady().then(() => {
-  protocol.handle(SCHEME, req => {
-    const { host, pathname } = new URL(req.url);
-    if (host !== HOST || (pathname !== '/' && pathname !== '/index.html')) {
-      return new Response('Not found', { status: 404 });
-    }
-    return net.fetch(pathToFileURL(INDEX).toString());
-  });
-
+function createWindow() {
   const win = new BrowserWindow({
     width: 1440,
     height: 900,
@@ -55,6 +61,30 @@ app.whenReady().then(() => {
   });
   win.removeMenu();
   win.loadURL(ENTRY);
+  return win;
+}
+
+app.whenReady().then(() => {
+  protocol.handle(SCHEME, req => {
+    const { host, pathname } = new URL(req.url);
+    if (host !== HOST || (pathname !== '/' && pathname !== '/index.html')) {
+      return new Response('Not found', { status: 404 });
+    }
+    return net.fetch(pathToFileURL(INDEX).toString());
+  });
+
+  session.defaultSession.setPermissionRequestHandler((contents, permission, callback, details) => {
+    callback(mediaOnlyPermission(contents, permission, details));
+  });
+  session.defaultSession.setPermissionCheckHandler((contents, permission, requestingOrigin, details) =>
+    mediaOnlyPermission(contents, permission, details, requestingOrigin));
+
+  createWindow();
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+  });
 });
 
-app.on('window-all-closed', () => app.quit());
+app.on('window-all-closed', () => {
+  if (process.platform !== 'darwin') app.quit();
+});
