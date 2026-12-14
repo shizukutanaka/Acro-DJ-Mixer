@@ -171,6 +171,125 @@ const r = await page.evaluate(async () => {
   await deckA.ensureNodes(); await deckB.ensureNodes();
   out.nodes = !!(deckA.engine && deckA.deckGain && deckA.xfGain);
 
+  await latencyReady();
+  const pdcRep = latencyReport();
+  const pdcCrusher = pdcRep.measurement.crusherSamples;
+  const pdcLimiter = pdcRep.measurement.limiterSamples;
+  const pdcApplied = Object.fromEntries(pdcRep.appliedCompensation.map(c => [c.label, c.delaySamples]));
+  const pdcRoute = id => pdcRep.routes.find(r => r.id === id);
+  const pdcPair = pair => pdcRep.alignment.find(r => r.pair === pair);
+  out.pdcMeasured = pdcRep.measurement.state === 'measured' &&
+    Number.isFinite(pdcCrusher) && pdcCrusher >= 0 &&
+    Number.isFinite(pdcLimiter) && pdcLimiter > 0 && !pdcRep.measurement.error;
+  out.pdcCompNodes = ['a-beatfx-pre', 'a-cue-pfl', 'b-beatfx-pre', 'b-cue-pfl']
+    .every(k => Math.abs((pdcApplied[k] ?? -1) - pdcCrusher) < 0.75);
+  out.pdcRouteTotals = pdcRoute('deck-program-master').totalSamples === pdcCrusher + pdcLimiter &&
+    pdcRoute('deck-pfl-phones').totalSamples === pdcCrusher &&
+    pdcRoute('deck-pgm-phones').totalSamples === pdcCrusher &&
+    pdcRoute('sampler-program-master').totalSamples === pdcCrusher + pdcLimiter &&
+    pdcRoute('mic-program-master').totalSamples === pdcLimiter;
+  out.pdcAlignmentVisible = ['deck PFL vs deck PGM in phones', 'pre-tap beat FX input vs dry deck at the return sum', 'sampler vs deck program at master']
+    .every(pair => pdcPair(pair).compensatedOffsetSamples === 0) &&
+    pdcPair('mic vs deck program at master').excluded === true &&
+    pdcRep.exclusions.some(r => r.id === 'beat-fx-musical-time') &&
+    pdcRep.exclusions.some(r => r.id === 'mic-program-master');
+  const pdcNullRun = async compSamples => {
+    const sr = ctx.sampleRate, len = 8192;
+    const oc = new OfflineAudioContext(2, len, sr);
+    const src = oc.createBufferSource();
+    const buf = oc.createBuffer(2, len, sr);
+    for (const ch of [0, 1]) {
+      const d = buf.getChannelData(ch);
+      for (let i = 0; i < len; i++) d[i] = Math.sin(2 * Math.PI * 1000 * i / sr) * 0.5;
+    }
+    src.buffer = buf;
+    const shaped = oc.createWaveShaper();
+    shaped.curve = Deck.linCurve();
+    shaped.oversample = '2x';
+    src.connect(shaped);
+    const inv = oc.createGain();
+    inv.gain.value = -1;
+    src.connect(inv);
+    let reference = inv;
+    if (compSamples) {
+      const d = oc.createDelay(0.02);
+      d.delayTime.value = compSamples / sr;
+      inv.connect(d);
+      reference = d;
+    }
+    const sum = oc.createGain();
+    shaped.connect(sum);
+    reference.connect(sum);
+    sum.connect(oc.destination);
+    src.start();
+    const rb = await oc.startRendering();
+    const x = rb.getChannelData(0);
+    let power = 0, max = 0;
+    for (let i = 1024; i < 4096; i++) {
+      power += x[i] * x[i];
+      max = Math.max(max, Math.abs(x[i]));
+    }
+    return { max, rmsRatio: Math.sqrt(power / 3072) / 0.5 };
+  };
+  const pdcNullOpen = await pdcNullRun(0);
+  const pdcNullClosed = await pdcNullRun(pdcCrusher);
+  out.pdcNullCompensated = pdcNullClosed.rmsRatio < 0.001 && pdcNullClosed.max < 0.005 &&
+    (pdcCrusher === 0 || pdcNullOpen.rmsRatio > 0.05);
+
+  const pdcProbeSrc = `class PdcProbe extends AudioWorkletProcessor{
+    constructor(){super();this.pos=0;this.done=false;this.stats=[]}
+    process(inputs,outputs){
+      const n=(inputs[0]&&inputs[0][0]&&inputs[0][0].length)||128;
+      for(let i=0;i<inputs.length;i++){
+        const ch=inputs[i]&&inputs[i][0];
+        if(!ch)continue;
+        if(!this.stats[i])this.stats[i]={peak:-1,peakAbs:0};
+        const st=this.stats[i];
+        for(let k=0;k<n;k++){
+          const a=Math.abs(ch[k]);
+          if(a>st.peakAbs){st.peakAbs=a;st.peak=this.pos+k}
+        }
+      }
+      this.pos+=n;
+      if(!this.done&&this.pos>4096){this.done=true;this.port.postMessage({stats:this.stats})}
+      if(outputs[0])for(const ch of outputs[0])ch.fill(0);
+      return true;
+    }
+  }
+  registerProcessor('pdcprobe',PdcProbe);`;
+  await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([pdcProbeSrc], { type: 'text/javascript' })));
+  const pdcProbe = new AudioWorkletNode(ctx, 'pdcprobe', { numberOfInputs: 4, numberOfOutputs: 1, outputChannelCount: [1] });
+  const pdcSink = ctx.createGain();
+  pdcSink.gain.value = 0;
+  pdcProbe.connect(pdcSink);
+  pdcSink.connect(ctx.destination);
+  const pdcImpulse = ctx.createBuffer(2, 1024, ctx.sampleRate);
+  pdcImpulse.getChannelData(0)[0] = 0.5;
+  pdcImpulse.getChannelData(1)[0] = 0.5;
+  const pdcSrc = ctx.createBufferSource();
+  pdcSrc.buffer = pdcImpulse;
+  pdcSrc.connect(pdcProbe, 0, 0);
+  pdcSrc.connect(deckA.deckGain);
+  pdcSrc.connect(deckA.cueComp);
+  deckA.fxComp.connect(pdcProbe, 0, 1);
+  deckA.crusher.connect(pdcProbe, 0, 2);
+  deckA.cueComp.connect(pdcProbe, 0, 3);
+  const pdcProbeDone = new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('pdc probe timeout')), 3000);
+    pdcProbe.port.onmessage = e => { clearTimeout(timer); resolve(e.data); };
+  });
+  pdcSrc.start(ctx.currentTime + 0.05);
+  const pdcLive = await pdcProbeDone;
+  pdcSrc.disconnect();
+  for (const n of [deckA.fxComp, deckA.crusher, deckA.cueComp]) {
+    try { n.disconnect(pdcProbe); } catch (_) {}
+  }
+  pdcProbe.disconnect();
+  pdcSink.disconnect();
+  const pdcPeak = i => pdcLive.stats[i] && pdcLive.stats[i].peak;
+  out.pdcLiveAligned = pdcPeak(1) === pdcPeak(2) && pdcPeak(3) === pdcPeak(2) &&
+    pdcPeak(2) - pdcPeak(0) === pdcCrusher;
+
   deckA.play();
   out.plays = deckA.playing === true;
   deckA.pause();

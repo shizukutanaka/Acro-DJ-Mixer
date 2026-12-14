@@ -276,6 +276,159 @@ let cueDest = null, cueAudio = null, cueIn = null, cueAnalyser = null, pgmSend =
 let micStream = null, micSrc = null, micGain = null, micHp = null, micAn = null, micLow = null, micHigh = null, micGate = null, micGateT = 0;
 let wsolaModuleReady = false;
 
+const latencyState = {
+  crusherSamples: 128,
+  limiterSamples: null,
+  measured: false,
+  error: null,
+  promise: null,
+};
+const latencyCompensators = [];
+
+function latencyCompensationDelay(ac, label) {
+  const d = ac.createDelay(0.02);
+  d.delayTime.value = latencyState.crusherSamples / ac.sampleRate;
+  latencyCompensators.push({ label, node: d });
+  return d;
+}
+
+function refreshLatencyCompensators() {
+  if (!ctx) return;
+  const sec = latencyState.crusherSamples / ctx.sampleRate;
+  for (const c of latencyCompensators) c.node.delayTime.setTargetAtTime(sec, ctx.currentTime, 0.01);
+}
+
+async function renderLatencyProbe(sampleRate, build) {
+  const len = 4096;
+  const OfflineCtx = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+  const oc = new OfflineCtx(2, len, sampleRate);
+  const src = oc.createBufferSource();
+  const buf = oc.createBuffer(2, len, sampleRate);
+  for (const ch of [0, 1]) buf.getChannelData(ch)[0] = 1;
+  src.buffer = buf;
+  const end = build ? build(oc, src) : src;
+  end.connect(oc.destination);
+  src.start();
+  const rb = await oc.startRendering();
+  const data = rb.getChannelData(0);
+  let peak = 0, peakAbs = 0;
+  for (let i = 0; i < data.length; i++) {
+    const a = Math.abs(data[i]);
+    if (a > peakAbs) { peakAbs = a; peak = i; }
+  }
+  return peak;
+}
+
+async function measureLatencyProfile(ac) {
+  const direct = await renderLatencyProbe(ac.sampleRate, null);
+  const crusherRaw = await renderLatencyProbe(ac.sampleRate, (oc, src) => {
+    const w = oc.createWaveShaper();
+    const curve = new Float32Array(1025);
+    for (let i = 0; i < 1025; i++) curve[i] = -1 + (2 * i) / 1024;
+    w.curve = curve;
+    w.oversample = '2x';
+    src.connect(w);
+    return w;
+  });
+  const limiterRaw = await renderLatencyProbe(ac.sampleRate, (oc, src) => {
+    const c = oc.createDynamicsCompressor();
+    c.threshold.value = -3; c.knee.value = 0;
+    c.ratio.value = 20; c.attack.value = 0.001; c.release.value = 0.1;
+    src.connect(c);
+    return c;
+  });
+  const crusher = crusherRaw - direct;
+  const limiter = limiterRaw - direct;
+  const max = Math.ceil(ac.sampleRate * 0.02);
+  if (Number.isFinite(crusher) && crusher >= 0 && crusher <= max) latencyState.crusherSamples = crusher;
+  if (Number.isFinite(limiter) && limiter >= 0 && limiter <= max) latencyState.limiterSamples = limiter;
+  latencyState.measured = true;
+  refreshLatencyCompensators();
+}
+
+function ensureLatencyCalibration(ac) {
+  if (!latencyState.promise) {
+    latencyState.promise = measureLatencyProfile(ac).catch(err => {
+      latencyState.error = String(err && err.message || err);
+    });
+  }
+  return latencyState.promise;
+}
+
+function latencyReady() {
+  return latencyState.promise || Promise.resolve();
+}
+
+function latencyReport() {
+  const sr = ctx ? ctx.sampleRate : 44100;
+  const crusher = latencyState.crusherSamples;
+  const limiter = latencyState.limiterSamples == null ? Math.round(sr * 0.006) : latencyState.limiterSamples;
+  const ms = v => v == null ? null : +(v / sr * 1000).toFixed(3);
+  const route = (id, input, output, totalSamples, components, extra = {}) => ({
+    id, input, output, totalSamples, totalMs: ms(totalSamples), components, ...extra,
+  });
+  return {
+    sampleRate: sr,
+    measurement: {
+      state: latencyState.measured ? 'measured' : 'fallback',
+      crusherSamples: crusher,
+      limiterSamples: latencyState.limiterSamples,
+      limiterSamplesUsed: limiter,
+      error: latencyState.error,
+    },
+    appliedCompensation: latencyCompensators.map(c => ({
+      label: c.label,
+      delaySamples: +(c.node.delayTime.value * sr).toFixed(3),
+    })),
+    routes: [
+      route('deck-program-master', 'deck engine', 'master output', crusher + limiter, [
+        { name: 'deck crush waveshaper', samples: crusher },
+        { name: 'master limiter', samples: limiter },
+      ]),
+      route('deck-pfl-phones', 'deck engine', 'headphone cue bus', crusher, [
+        { name: 'latency compensation', samples: crusher },
+      ]),
+      route('deck-pgm-phones', 'deck engine', 'headphone PGM blend', crusher, [
+        { name: 'deck crush waveshaper', samples: crusher },
+      ]),
+      route('sampler-program-master', 'sampler voice', 'master output', crusher + limiter, [
+        { name: 'latency compensation', samples: crusher },
+        { name: 'master limiter', samples: limiter },
+      ]),
+      route('mic-program-master', 'microphone', 'master output', limiter, [
+        { name: 'master limiter', samples: limiter },
+      ], { compensated: false }),
+      route('beat-fx-pre-return', 'pre-fader filter tap', 'deck bus return', null, [
+        { name: 'latency compensation', samples: crusher },
+      ], {
+        processingSamples: crusher,
+        intentionalDelay: 'effect-dependent musical time is excluded',
+        hiddenOffsetAfterCompensationSamples: 0,
+      }),
+      route('beat-fx-post-return', 'post-crossfader tap', 'deck bus return', null, [
+        { name: 'inherited deck dry-path latency', samples: crusher },
+      ], {
+        processingSamples: crusher,
+        intentionalDelay: 'effect-dependent musical time is excluded',
+        compensationSamples: 0,
+        hiddenOffsetAfterCompensationSamples: 0,
+      }),
+    ],
+    alignment: [
+      { pair: 'deck PFL vs deck PGM in phones', uncompensatedOffsetSamples: -crusher, compensatedOffsetSamples: 0 },
+      { pair: 'pre-tap beat FX input vs dry deck at the return sum', uncompensatedOffsetSamples: -crusher, compensatedOffsetSamples: 0 },
+      { pair: 'sampler vs deck program at master', uncompensatedOffsetSamples: -crusher, compensatedOffsetSamples: 0 },
+      { pair: 'mic vs deck program at master', uncompensatedOffsetSamples: -crusher, compensatedOffsetSamples: -crusher, excluded: true },
+    ],
+    exclusions: [
+      { id: 'mic-program-master', reason: 'live monitor input; adding deck latency would make talkback worse, and it has no parallel dry copy to null against' },
+      { id: 'beat-fx-musical-time', reason: 'echo, flanger, reverb and ping-pong times are intentional effect parameters, not processing latency to be removed' },
+      { id: 'noise-program', reason: 'the noise effect is an independent generated source, not a delayed copy of deck audio' },
+      { id: 'cue-preview-auditions', reason: 'library, hot-cue and sampler auditions are independent one-shot monitoring feeds, not parallel program returns' },
+    ],
+  };
+}
+
 // Playback engine: holds the decoded channel data, advances content at `rate`.
 // Keylock off: linear-interp resample (classic varispeed, pitch follows tempo).
 // Keylock on: WSOLA — emit H samples per frame while consuming H*rate input,
@@ -488,6 +641,7 @@ function audio() {
     kwS2 = { x1: 0, x2: 0, y1: 0, y2: 0 };
     luRing.length = 0;
   }
+  ensureLatencyCalibration(ctx);
   if (ctx.state === 'suspended') ctx.resume();
   return ctx;
 }
@@ -1739,9 +1893,13 @@ class Deck {
     this.filter = ac.createBiquadFilter();
     this.filter.type = 'lowpass'; this.filter.frequency.value = 20000; this.filter.Q.value = 0.9;
     this.setFilter(parseFloat(this.filterEl.value));
+    this.fxComp = latencyCompensationDelay(ac, this.side + '-beatfx-pre');
+    this.filter.connect(this.fxComp);
     this.cueSend = ac.createGain();
     this.cueSend.gain.value = this.cueOn ? 1 : 0;
     this.cueSend.connect(cueBus());
+    this.cueComp = latencyCompensationDelay(ac, this.side + '-cue-pfl');
+    this.cueComp.connect(this.cueSend);
     // Mid/side stem stage: fixed splitter->merger topology, mode only
     // reweights the four matrix gains — click-free mode switches.
     this.msplit = ac.createChannelSplitter(2);
@@ -1797,7 +1955,7 @@ class Deck {
     this.delayWet.gain.value = 0;
     this.delaySend = ac.createGain();
     this.delaySend.gain.value = 0;
-    this.filter.connect(this.delaySend);
+    this.fxComp.connect(this.delaySend);
     this.delaySend.connect(this.delay);
     this.delay.connect(this.delayFb);
     this.delayFb.connect(this.delay);
@@ -1822,7 +1980,7 @@ class Deck {
     this.flFb.gain.value = 0.5;
     this.flWet = ac.createGain();
     this.flWet.gain.value = 0;
-    this.filter.connect(this.flDelay);
+    this.fxComp.connect(this.flDelay);
     this.flDelay.connect(this.flFb);
     this.flFb.connect(this.flDelay);
     this.flDelay.connect(this.flWet);
@@ -1875,7 +2033,7 @@ class Deck {
     this.verbWet = ac.createGain(); this.verbWet.gain.value = 0;
     this.verbSend = ac.createGain();
     this.verbSend.gain.value = 0;
-    this.filter.connect(this.verbSend);
+    this.fxComp.connect(this.verbSend);
     this.verbSend.connect(this.verb);
     this.verb.connect(this.verbWet);
     this.verbWet.connect(this.xfGain);
@@ -1895,7 +2053,7 @@ class Deck {
       this.node = new AudioWorkletNode(ac, 'wsola', { numberOfInputs: 0, outputChannelCount: [2] });
       this.node.port.onmessage = e => this.onMsg(e.data);
       this.node.connect(this.deckGain);
-      this.node.connect(this.cueSend);
+      this.node.connect(this.cueComp);
       this.engine = 'worklet';
       if (this.keylock) this.node.port.postMessage({ type: 'keylock', on: true });   // restored before the graph existed
       // Transpose is likewise restored before the engine exists (sess
@@ -1987,7 +2145,7 @@ class Deck {
       src.buffer = this.buffer;
       src.playbackRate.value = this.rate * this.bendMul * this.spinMul;
       src.connect(this.deckGain);
-      src.connect(this.cueSend);
+      src.connect(this.cueComp);
       if (this.loopOn) { src.loop = true; src.loopStart = this.loopStart; src.loopEnd = this.loopEnd; }
       src.onended = () => {
         if (src !== this.source) return;
@@ -2305,13 +2463,13 @@ class Deck {
   // the source edge, existing feedback content keeps cycling.
   setFxTap(post) {
     if (!this.delay) return;
-    const src = post ? this.xfGain : this.filter;
+    const src = post ? this.xfGain : this.fxComp;
     // Rewire the SEND nodes, not the effect cores: echo and verb are
     // fed through delaySend/verbSend (the FX-on gate). Connecting to
     // the cores directly would bypass that gate — the old edge also
     // stays live, doubling the send.
     for (const send of [this.delaySend, this.flDelay, this.verbSend]) {
-      try { this.filter.disconnect(send); } catch (_) {}
+      try { this.fxComp.disconnect(send); } catch (_) {}
       try { this.xfGain.disconnect(send); } catch (_) {}
       src.connect(send);
     }
@@ -4804,6 +4962,7 @@ async function padsRestore() {
 let smpCleared = null;   // last destructive pad write {i, slot, label, title, overwrite} — right-click restores it: an empty pad gets its cleared sample back, an overwritten pad its pre-drop sample (one level, ADR-0420)
 
 let smpGain = null;
+let smpComp = null;
 let smpPrev = null;
 let smpPrevPad = -1;   // pad index owning the audition — a second right-click on it is a stop switch
 let padPrev = null, padPrevOwner = null, padPrevPad = null;   // deck hot-cue preview voice, its deck, its pad
@@ -4862,7 +5021,9 @@ smpSlots.forEach((_, i) => {
     if (!smpGain) {   // shared pad bus — one knob rides all four
       smpGain = ac.createGain();
       smpGain.gain.value = parseFloat(document.getElementById('smp-gain').value);
-      smpGain.connect(masterGain);
+      smpComp = latencyCompensationDelay(ac, 'sampler-program');
+      smpGain.connect(smpComp);
+      smpComp.connect(masterGain);
     }
     const src = ac.createBufferSource();
     src.buffer = slot.buf;
