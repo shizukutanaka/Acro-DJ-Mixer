@@ -4116,9 +4116,145 @@ xfcurve.addEventListener('change', applyCrossfade);
 // other deck starts on its first grid beat, syncs, and the crossfader
 // rides across over 8 beats. Disarms after each fade; clicking during a
 // fade cancels it and leaves the xfader where it is.
-const autoMix = { on: false, fade: null, len: 8 };   // len = fade length in beats (shift+Auto = 32)
+const autoMix = { on: false, fade: null, len: 8, tempo: null };   // len = fade length in beats (shift+Auto = 32)
 const autoBtn = document.getElementById('automix');
 const TRANSITION_GATE_MAX_OFFSET = 0.002;
+// Fixed auto-DJ tempo-migration rules (not user parameters): move in
+// steps no larger than 1 BPM, hold each step for 8 bars, and use a
+// midpoint handoff when the tracks are more than 4 BPM apart — four
+// post-handoff steps is the largest direct migration the subtle rule
+// already covers without splitting the work across both decks.
+const AUTO_TEMPO_STEP_BPM = 1;
+const AUTO_TEMPO_STEP_BARS = 8;
+const AUTO_TEMPO_MIDPOINT_DIFF_BPM = 4;
+const AUTO_TEMPO_STEP_BEATS = AUTO_TEMPO_STEP_BARS * 4;
+
+function tempoStepTargets(start, target, maxStep = AUTO_TEMPO_STEP_BPM) {
+  const out = [];
+  let cur = start;
+  for (let guard = 0; guard < 1000 && Math.abs(target - cur) > 1e-9; guard++) {
+    const delta = Math.sign(target - cur) * Math.min(maxStep, Math.abs(target - cur));
+    cur = Math.abs(target - (cur + delta)) < 1e-9 ? target : cur + delta;
+    out.push(cur);
+  }
+  return out;
+}
+
+// Bar-indexed effective-BPM trajectory for one transition. `events`
+// are tempo changes only: approach changes happen before the fade, the
+// tempo is constant across the handoff fade, and completion changes
+// resume on the incoming deck after the handoff. A plain transition
+// hands over at the outgoing tempo; a large difference first meets at
+// the midpoint, then completes the remaining distance after handoff.
+function autoTempoTrajectory(fromBpm, toBpm, fadeBeats, allowMidpoint = true) {
+  if (!Number.isFinite(fromBpm) || !Number.isFinite(toBpm) || fromBpm <= 0 || toBpm <= 0) return null;
+  const useMidpoint = allowMidpoint && Math.abs(toBpm - fromBpm) > AUTO_TEMPO_MIDPOINT_DIFF_BPM;
+  const handoffBpm = useMidpoint ? (fromBpm + toBpm) / 2 : fromBpm;
+  const approach = tempoStepTargets(fromBpm, handoffBpm);
+  const completion = tempoStepTargets(handoffBpm, toBpm);
+  const handoffBar = approach.length * AUTO_TEMPO_STEP_BARS + fadeBeats / 4;
+  const events = [];
+  approach.forEach((bpm, i) => events.push({ bar: i * AUTO_TEMPO_STEP_BARS, bpm, phase: 'approach' }));
+  completion.forEach((bpm, i) => events.push({ bar: handoffBar + i * AUTO_TEMPO_STEP_BARS, bpm, phase: 'completion' }));
+  return { fromBpm, toBpm, handoffBpm, useMidpoint, approach, completion, handoffBar, events };
+}
+
+function autoTempoTiming(d, to, len) {
+  if (!d.buffer || !d.grid || !to.grid) return null;
+  const beat = 60 / d.grid.bpm;
+  const fadeAt = plannedFadeAt(d, len, beat);
+  if (!Number.isFinite(fadeAt) || fadeAt < 0) return null;
+  const trajectory = autoTempoTrajectory(d.grid.bpm * d.rate, to.grid.bpm, len);
+  if (!trajectory) return null;
+  return {
+    beat,
+    fadeAt,
+    prepAt: fadeAt - trajectory.approach.length * AUTO_TEMPO_STEP_BEATS * beat,
+    trajectory,
+  };
+}
+
+function setDeckEffectiveBpm(d, bpm) {
+  const rate = Math.min(Math.max(bpm / d.grid.bpm, 1 - d.tempoRange), 1 + d.tempoRange);
+  d.tempoEl.value = rate;
+  d.setRate(rate);
+}
+
+function autoTempoLock(d, m, key) {
+  if (d.engine === 'worklet' && !d.keylock) {
+    d.toggleKeylock();
+    m[key] = true;
+  }
+}
+
+function autoTempoUnlock(d, m, key) {
+  if (m[key] && d.keylock) d.toggleKeylock();
+  m[key] = false;
+}
+
+function stopAutoTempo(rollback = false) {
+  const m = autoMix.tempo;
+  if (!m) return;
+  autoMix.tempo = null;
+  if (rollback) {
+    if (m.from.buffer === m.fromBuffer) {
+      m.from.tempoEl.value = m.fromRate0;
+      m.from.setRate(m.fromRate0);
+    }
+    if (m.to.buffer === m.toBuffer) {
+      m.to.tempoEl.value = m.toRate0;
+      m.to.setRate(m.toRate0);
+    }
+  }
+  autoTempoUnlock(m.from, m, 'lockedFrom');
+  autoTempoUnlock(m.to, m, 'lockedTo');
+}
+
+function applyAutoTempoStep(m, phase, index) {
+  const deck = phase === 'approach' ? m.from : m.to;
+  const expected = phase === 'approach' ? m.fromBuffer : m.toBuffer;
+  const bpm = m.trajectory[phase][index];
+  if (deck.buffer !== expected || !deck.grid || bpm == null) return false;
+  autoTempoLock(deck, m, phase === 'approach' ? 'lockedFrom' : 'lockedTo');
+  setDeckEffectiveBpm(deck, bpm);
+  const nextAt = deck.pos() + AUTO_TEMPO_STEP_BEATS * (60 / deck.grid.bpm);
+  if (phase === 'approach') {
+    m.approachApplied = index;
+    m.approachNextAt = nextAt;
+  } else {
+    m.completeApplied = index;
+    m.completeNextAt = nextAt;
+  }
+  return true;
+}
+
+function updateAutoTempo() {
+  const m = autoMix.tempo;
+  if (!m) return;
+  const stale = m.phase === 'complete'
+    ? m.to.buffer !== m.toBuffer
+    : m.from.buffer !== m.fromBuffer || m.to.buffer !== m.toBuffer;
+  if (stale) {
+    stopAutoTempo(false);
+    return;
+  }
+  if (m.phase === 'wait' && m.from.pos() >= m.prepAt) {
+    m.phase = 'approach';
+    applyAutoTempoStep(m, 'approach', 0);
+  }
+  if (m.phase === 'approach') {
+    // Never catch up a missed run of steps in one tick: each tempo
+    // must actually survive for its 8 bars. If a stall makes the
+    // midpoint unreachable before the fade, fireFade degrades to the
+    // direct handoff instead of compressing the trajectory.
+    if (m.approachApplied + 1 < m.trajectory.approach.length && m.from.pos() >= m.approachNextAt)
+      applyAutoTempoStep(m, 'approach', m.approachApplied + 1);
+  } else if (m.phase === 'complete') {
+    if (m.completeApplied + 1 < m.trajectory.completion.length && m.to.pos() >= m.completeNextAt)
+      applyAutoTempoStep(m, 'completion', m.completeApplied + 1);
+    if (m.completeApplied >= m.trajectory.completion.length - 1) stopAutoTempo(false);
+  }
+}
 
 function plannedFadeAt(d, len, beat) {
   const dEnd = d._endAt || d.buffer.duration;
@@ -4136,12 +4272,28 @@ function transitionGatePlan(fromDeck, toBuffer, toGrid, tempoRange, len, curve) 
   const beat = 60 / fromDeck.grid.bpm;
   const fadeAt = plannedFadeAt(fromDeck, len, beat);
   if (!Number.isFinite(fadeAt) || fadeAt < 0) return null;
-  const needRate = (fromDeck.grid.bpm * fromDeck.rate) / toGrid.bpm;
+  // The gate runs while the previous handoff's completion walk may
+  // still own the playing deck. Judge the NEXT transition against the
+  // tempo that walk is bound for, then against the fixed midpoint plan —
+  // not against whichever intermediate rate happens to be live now.
+  const activeCompletion = autoMix.tempo && autoMix.tempo.phase === 'complete' &&
+    autoMix.tempo.to === fromDeck ? autoMix.tempo : null;
+  const startBpm = activeCompletion ? activeCompletion.trajectory.toBpm : fromDeck.grid.bpm * fromDeck.rate;
+  const trajectory = autoTempoTrajectory(startBpm, toGrid.bpm, len);
+  if (!trajectory) return null;
+  const prepAt = fadeAt - trajectory.approach.length * AUTO_TEMPO_STEP_BEATS * beat;
+  const pos = typeof fromDeck.pos === 'function' ? fromDeck.pos() : 0;
+  const canPrepare = prepAt >= 0 && pos < prepAt;
+  const handoffBpm = canPrepare ? trajectory.handoffBpm : startBpm;
+  const fromNeed = handoffBpm / fromDeck.grid.bpm;
+  const fromRange = Number.isFinite(fromDeck.tempoRange) ? fromDeck.tempoRange : tempoRange;
+  const fromRate = Math.min(Math.max(fromNeed, 1 - fromRange), 1 + fromRange);
+  const needRate = handoffBpm / toGrid.bpm;
   const toRate = Math.min(Math.max(needRate, 1 - tempoRange), 1 + tempoRange);
   return {
     duration: len * beat,
     curve,
-    from: { buffer: fromDeck.buffer, grid: fromDeck.grid, start: fadeAt, rate: fromDeck.rate },
+    from: { buffer: fromDeck.buffer, grid: fromDeck.grid, start: fadeAt, rate: fromRate },
     to: { buffer: toBuffer, grid: toGrid, start: toGrid.beatOff || 0, rate: toRate },
   };
 }
@@ -4475,6 +4627,7 @@ recBtn.addEventListener('click', async e => {
 autoBtn.addEventListener('click', e => {
   if (autoMix.fade) {                                     // cancel mid-fade
     const f = autoMix.fade; autoMix.fade = null;
+    stopAutoTempo(true);   // tempo migration rolls back with the rest of the transition
     f.from.setFilter(parseFloat(f.from.filterEl.value));  // restore knob position
     if (f.echoed) f.from.setEcho(parseFloat(f.from.echoEl.value));   // delay send back to the knob
     if (f.to && f.to.eq) f.to.setBand('low', parseFloat(f.to.eqEls.low.value));    // restore bass swap
@@ -4508,7 +4661,10 @@ autoBtn.addEventListener('click', e => {
   autoMix.len = e.shiftKey ? 32 : 8;                      // shift arms a long 32-beat fade
   autoMix.on = !autoMix.on;
   autoBtn.classList.toggle('on', autoMix.on);
-  if (!autoMix.on) autoBtn.textContent = 'Auto';
+  if (!autoMix.on) {
+    if (autoMix.tempo) stopAutoTempo(autoMix.tempo.phase !== 'complete');
+    autoBtn.textContent = 'Auto';
+  }
   renderLibrary();
 });
 
@@ -4527,6 +4683,7 @@ window.addEventListener('beforeunload', e => {
 window.addEventListener('pagehide', () => { clearTimeout(sessTimer); sessSave(); padsFlush(); });
 
 function autoMixTick() {
+  updateAutoTempo();
   if (autoMix.fade) {
     const f = autoMix.fade;
     const k = Math.min((ctx.currentTime - f.t0) / f.dur, 1);
@@ -4566,6 +4723,22 @@ function autoMixTick() {
       if (f.echoed) f.from.setEcho(parseFloat(f.from.echoEl.value));   // delay send back to the knob
       if (f.to && f.to.eq) f.to.setBand('low', parseFloat(f.to.eqEls.low.value));   // restore bass
       f.from.pause();   // faded out — let it stop rather than play silently
+      // The outgoing deck's tempo move belongs to the transition only:
+      // restore its hand position now that it is silent. The incoming
+      // deck then walks the completion half of the fixed trajectory.
+      const tm = autoMix.tempo;
+      if (tm) {
+        if (tm.from.buffer === tm.fromBuffer) {
+          tm.from.tempoEl.value = tm.fromRate0;
+          tm.from.setRate(tm.fromRate0);
+        }
+        autoTempoUnlock(tm.from, tm, 'lockedFrom');
+        if (tm.trajectory.completion.length) {
+          tm.phase = 'complete';
+          tm.completeApplied = -1;
+          if (!applyAutoTempoStep(tm, 'completion', 0)) stopAutoTempo(false);
+        } else stopAutoTempo(false);
+      }
       // Continuous radio: load the next library track into the vacated
       // deck and keep Auto armed — the playlist walks the library until
       // it runs out of next tracks or Auto is clicked off.
@@ -4594,7 +4767,26 @@ function autoMixTick() {
     // transitions always start on a downbeat like a human DJ
     // playing a phrase. No grid means no bars, so fall back to the
     // raw remaining-beats threshold.
-    const fadeAt = plannedFadeAt(d, autoMix.len, beat);
+    const timing = autoTempoTiming(d, to, autoMix.len);
+    const fadeAt = timing ? timing.fadeAt : plannedFadeAt(d, autoMix.len, beat);
+    // A large tempo difference owns an approach zone before the fade:
+    // when the library gave us enough runway, start it on this bar and
+    // walk the outgoing deck toward the midpoint in the fixed steps.
+    // Arming too late (or a track too short for the full approach)
+    // degrades to the old direct handoff rather than compressing the
+    // steps — the step cap is never traded away.
+    if (timing && timing.prepAt >= 0 && timing.trajectory.approach.length &&
+        !autoMix.tempo && d.pos() < timing.prepAt) {
+      autoMix.tempo = {
+        phase: 'wait', from: d, to,
+        trajectory: timing.trajectory,
+        prepAt: timing.prepAt, fadeAt: timing.fadeAt,
+        fromBuffer: d.buffer, toBuffer: to.buffer,
+        fromRate0: d.rate, toRate0: to.rate,
+        approachApplied: -1, completeApplied: -1,
+        lockedFrom: false, lockedTo: false,
+      };
+    }
     // Countdown on the button: beats until the fade fires.
     autoBtn.textContent = 'Auto ' + Math.max(0, Math.ceil((fadeAt - d.pos()) / beat)) + 'b';
     if (d._fadeAt !== fadeAt) { d._fadeAt = fadeAt; d._drawnPos = undefined; }
@@ -4610,6 +4802,43 @@ function fireCandidate(d, to) {
 }
 
 function fireFade(d, to, beat) {
+  let prepared = autoMix.tempo && autoMix.tempo.from === d && autoMix.tempo.to === to ? autoMix.tempo : null;
+  // Alt+Auto can fire before a prepared approach has run its course,
+  // and a stalled clock can leave it incomplete at the planned point.
+  // Either way the handoff must not jump compressed steps: keep whatever
+  // tempo the approach already reached and degrade this handoff to the
+  // direct trajectory from the current effective BPM.
+  const approachDone = prepared &&
+    prepared.approachApplied >= prepared.trajectory.approach.length - 1;
+  if (prepared && (d.pos() < prepared.fadeAt - 0.001 || !approachDone)) {
+    stopAutoTempo(false);
+    prepared = null;
+  }
+  if (prepared) {
+    prepared.phase = 'fade';
+  } else if (d.grid && to.grid) {
+    // Continuous radio can fire the next tail while the previous
+    // completion walk is still active. Retire that walk before taking
+    // the current effective tempo as the next trajectory's start —
+    // overwriting the state object would strand its keylock ownership.
+    if (autoMix.tempo) stopAutoTempo(false);
+    const trajectory = autoTempoTrajectory(d.grid.bpm * d.rate, to.grid.bpm, autoMix.len, false);
+    if (trajectory) {
+      autoMix.tempo = {
+        phase: 'fade', from: d, to, trajectory,
+        prepAt: d.pos(), fadeAt: d.pos(),
+        fromBuffer: d.buffer, toBuffer: to.buffer,
+        fromRate0: d.rate, toRate0: to.rate,
+        approachApplied: -1, completeApplied: -1,
+        lockedFrom: false, lockedTo: false,
+      };
+    }
+  }
+  const tm = autoMix.tempo;
+  if (tm) {
+    autoTempoLock(d, tm, 'lockedFrom');
+    autoTempoLock(to, tm, 'lockedTo');
+  }
   to.seekTo(to.grid ? to.grid.beatOff : 0);
   if (d.grid && to.grid) to.syncTo(d);
   to.play();
