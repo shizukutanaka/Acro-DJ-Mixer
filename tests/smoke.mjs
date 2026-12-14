@@ -865,6 +865,152 @@ const r = await page.evaluate(async () => {
   const replanned = autoMixPick(gateRows, gatePlaying, 9999, new Set([9102]));
   out.transitionReplanSkips = !!(replanned.pick && replanned.pick.id === 9103);
 
+  // Fixed auto-DJ tempo trajectory (2026-12-14 patrol): tempo moves in
+  // <=1 BPM steps spaced by 8 bars, small differences hand over at the
+  // outgoing tempo, large differences meet at the midpoint first, and
+  // the incoming track completes the migration after the fade.
+  const trajSmall = autoTempoTrajectory(120, 124, 8);
+  const trajLarge = autoTempoTrajectory(120, 140, 8);
+  const trajectoryCapOk = tr => tr.events.every((e, i) => {
+    const prev = i ? tr.events[i - 1] : null;
+    const stepOk = Math.abs(e.bpm - (prev ? prev.bpm : tr.fromBpm)) <= AUTO_TEMPO_STEP_BPM + 1e-9;
+    const spacingOk = !prev || e.bar - prev.bar >= AUTO_TEMPO_STEP_BARS - 1e-9;
+    return stepOk && spacingOk;
+  });
+  out.tempoTrajectoryStepCap = trajectoryCapOk(trajSmall) && trajectoryCapOk(trajLarge);
+  out.tempoTrajectorySmallDirect = trajSmall.useMidpoint === false && trajSmall.handoffBpm === 120 &&
+    trajSmall.handoffBar === 2 && trajSmall.events.length === 4 &&
+    trajSmall.events.every(e => e.phase === 'completion') &&
+    Math.abs(trajSmall.events[trajSmall.events.length - 1].bpm - 124) < 1e-9;
+  out.tempoTrajectoryLargeMidpoint = trajLarge.useMidpoint === true && trajLarge.handoffBpm === 130 &&
+    trajLarge.approach.length === 10 && trajLarge.completion.length === 10 &&
+    trajLarge.handoffBar === 82 && trajLarge.events.filter(e => e.phase === 'completion')[0].bar === 82 &&
+    Math.abs(trajLarge.events[trajLarge.events.length - 1].bpm - 140) < 1e-9;
+  const trajFrac = autoTempoTrajectory(120, 120.5, 8);
+  out.tempoTrajectoryFractionalStep = trajFrac.events.length === 1 &&
+    Math.abs(trajFrac.events[0].bpm - 120.5) < 1e-9;
+  const trajJustLarge = autoTempoTrajectory(120, 124.5, 8);
+  out.tempoTrajectoryMidpointBoundary = trajJustLarge.useMidpoint === true &&
+    Math.abs(trajJustLarge.handoffBpm - 122.25) < 1e-9;
+  const timingFake = autoTempoTiming(
+    { buffer: { duration: 400 }, _endAt: 400, grid: { bpm: 120, beatOff: 0 }, rate: 1 },
+    { grid: { bpm: 140 } }, 8);
+  const timingBar = 4 * 60 / 120;
+  const onBar = t => Math.abs(t / timingBar - Math.round(t / timingBar)) < 1e-9;
+  out.tempoTimingPhrase = !!(timingFake && onBar(timingFake.prepAt) && onBar(timingFake.fadeAt));
+  out.tempoTimingApproach = !!(timingFake && timingFake.trajectory.approach.length === 10 &&
+    Math.abs(timingFake.fadeAt - timingFake.prepAt - 10 * AUTO_TEMPO_STEP_BEATS * 60 / 120) < 1e-9);
+
+  // The runtime state machine walks the same trajectory after handoff:
+  // 120 -> 124 starts with +1 BPM at handoff, takes the next +1 only
+  // after 8 bars on the incoming grid, never catches up skipped steps
+  // in one tick, preserves pitch with keylock while moving, and finishes
+  // exactly at rate 1.
+  const fakeDeck = bpm => ({
+    grid: { bpm, beatOff: 0 }, rate: 1, tempoRange: 0.16,
+    buffer: {}, engine: 'worklet', keylock: false,
+    tempoEl: { value: 1 }, _pos: 0, playing: false,
+    pos() { return this._pos; },
+    setRate(r) { this.rate = r; },
+    toggleKeylock() { this.keylock = !this.keylock; },
+    seekTo(p) { this._pos = p; },
+    syncTo(other) {
+      const rate = (other.grid.bpm * other.rate) / this.grid.bpm;
+      this.tempoEl.value = rate;
+      this.setRate(rate);
+    },
+    play() { this.playing = true; },
+    pause() { this.playing = false; },
+  });
+  const fakeFrom = fakeDeck(120), fakeTo = fakeDeck(124);
+  const runtimeTraj = autoTempoTrajectory(120, 124, 8, false);
+  autoMix.tempo = {
+    phase: 'complete', from: fakeFrom, to: fakeTo, trajectory: runtimeTraj,
+    prepAt: 0, fadeAt: 0, fromBuffer: fakeFrom.buffer, toBuffer: fakeTo.buffer,
+    fromRate0: 1, toRate0: 1,
+    approachApplied: -1, completeApplied: -1,
+    lockedFrom: false, lockedTo: false,
+  };
+  applyAutoTempoStep(autoMix.tempo, 'completion', 0);
+  const runtimeFirst = fakeTo.rate * 124;
+  const runtimeLocked = fakeTo.keylock;
+  const tempoStepLen = AUTO_TEMPO_STEP_BEATS * 60 / 124;
+  fakeTo._pos = tempoStepLen * 0.999;
+  updateAutoTempo();
+  const runtimeEarly = fakeTo.rate * 124;
+  fakeTo._pos = tempoStepLen;
+  updateAutoTempo();
+  const runtimeSecond = fakeTo.rate * 124;
+  fakeTo._pos = 3 * tempoStepLen;
+  updateAutoTempo();
+  const runtimeNoCatchup = fakeTo.rate * 124;
+  fakeTo._pos += tempoStepLen;
+  updateAutoTempo();
+  out.tempoRuntimeTrajectory = Math.abs(runtimeFirst - 121) < 1e-6 &&
+    Math.abs(runtimeEarly - 121) < 1e-6 && Math.abs(runtimeSecond - 122) < 1e-6 &&
+    Math.abs(runtimeNoCatchup - 123) < 1e-6 && runtimeLocked === true &&
+    autoMix.tempo === null && Math.abs(fakeTo.rate - 1) < 1e-9 && fakeTo.keylock === false;
+  autoMix.tempo = null;
+
+  // A large difference performs the approach on the outgoing deck, holds
+  // each 1 BPM step for 8 bars, and hands over with both decks effectively
+  // at the midpoint (120/140 -> 130) rather than jumping the difference.
+  const midFrom = fakeDeck(120), midTo = fakeDeck(140);
+  midFrom.buffer = { duration: 400 };
+  midFrom._endAt = 400;
+  const midTiming = autoTempoTiming(midFrom, midTo, 8);
+  autoMix.tempo = {
+    phase: 'wait', from: midFrom, to: midTo, trajectory: midTiming.trajectory,
+    prepAt: midTiming.prepAt, fadeAt: midTiming.fadeAt,
+    fromBuffer: midFrom.buffer, toBuffer: midTo.buffer,
+    fromRate0: 1, toRate0: 1,
+    approachApplied: -1, completeApplied: -1,
+    lockedFrom: false, lockedTo: false,
+  };
+  const midEff = d => d.grid.bpm * d.rate;
+  const midStepLen = AUTO_TEMPO_STEP_BEATS * 60 / 120;
+  midFrom._pos = midTiming.prepAt - 0.001;
+  updateAutoTempo();
+  const midBefore = midEff(midFrom);
+  midFrom._pos = midTiming.prepAt;
+  updateAutoTempo();
+  const midSteps = [midEff(midFrom)];
+  for (let i = 1; i < 10; i++) {
+    midFrom._pos += midStepLen;
+    updateAutoTempo();
+    midSteps.push(midEff(midFrom));
+  }
+  midFrom._pos = midTiming.fadeAt;
+  fireFade(midFrom, midTo, 0.5);
+  const midHandoff = [midEff(midFrom), midEff(midTo)];
+  const midLocks = [midFrom.keylock, midTo.keylock];
+  const midPhase = autoMix.tempo && autoMix.tempo.phase;
+  out.tempoRuntimeMidpointHandoff = midBefore === 120 &&
+    midSteps.every((bpm, i) => Math.abs(bpm - (121 + i)) < 1e-6) &&
+    Math.abs(midHandoff[0] - 130) < 1e-6 && Math.abs(midHandoff[1] - 130) < 1e-6 &&
+    midPhase === 'fade' && midLocks[0] === true && midLocks[1] === true;
+  autoMix.fade = null;
+  autoMix.tempo = null;
+
+  // The transition gate plans the NEXT fade against where the fixed
+  // migration will be then, not against an intermediate completion rate.
+  // Here 124 is still walking upward from 121 after the previous fade;
+  // the next 124 -> 134 transition is therefore planned through 129.
+  const gateFrom = {
+    buffer: { duration: 400 }, _endAt: 400,
+    grid: { bpm: 124, beatOff: 0 }, rate: 121 / 124, tempoRange: 0.16,
+    pos() { return 0; },
+  };
+  autoMix.tempo = {
+    phase: 'complete', to: gateFrom,
+    trajectory: { toBpm: 124 },
+  };
+  const projectedGate = transitionGatePlan(gateFrom, { duration: 400 }, { bpm: 134, beatOff: 0 }, 0.16, 8, 'smooth');
+  out.tempoGateProjectsHandoff = !!(projectedGate &&
+    Math.abs(projectedGate.from.rate * 124 - 129) < 1e-6 &&
+    Math.abs(projectedGate.to.rate * 134 - 129) < 1e-6);
+  autoMix.tempo = null;
+
   for (const row of await Library.all())
     if (!row.deleted_at && row.pad == null) await Library.remove(row.id);
   const clickCurrent = clickTrack(0, 0.9);
