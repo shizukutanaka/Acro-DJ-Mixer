@@ -27,12 +27,15 @@ const isAppUrl = url => {
   }
 };
 
-const isAppFrame = (contents, details, requestingOrigin) => [
-  details && details.requestingUrl,
-  details && details.securityOrigin,
-  requestingOrigin,
-  contents && contents.getURL(),
-].some(isAppUrl);
+const isAppFrame = (contents, details, requestingOrigin) => {
+  const sources = [
+    details && details.requestingUrl,
+    details && details.securityOrigin,
+    requestingOrigin,
+    contents && contents.getURL(),
+  ].filter(Boolean);
+  return sources.length > 0 && sources.every(isAppUrl);
+};
 
 const mediaOnlyPermission = (contents, permission, details, requestingOrigin) =>
   permission === 'media' && isAppFrame(contents, details, requestingOrigin);
