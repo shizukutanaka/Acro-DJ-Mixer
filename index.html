@@ -1686,7 +1686,7 @@ class Deck {
     // load path funnels here — same refusal as swapWith.
     if (autoMix.fade && (autoMix.fade.from === this || autoMix.fade.to === this)) {
       this.status('Finish or cancel the fade first.');
-      return;
+      return false;
     }
     killPadPrev(this);   // the old track's cue audition can't outlive it
     this.status('decoding…');
@@ -1700,12 +1700,12 @@ class Deck {
       const carried = meta && meta.decodedBuffer && typeof meta.decodedBuffer.getChannelData === 'function'
         ? meta.decodedBuffer : null;
       const data = carried ? null : await fileObj.arrayBuffer();
-      if (!live()) return;
+      if (!live()) return null;
       const buf = carried || await ac.decodeAudioData(data);
-      if (!live()) return;
+      if (!live()) return null;
       stat('loads');
       await this.ensureNodes();
-      if (!live()) return;
+      if (!live()) return null;
       this.stopPlayback();
       if (this.engine === 'worklet') {
         const chans = [];
@@ -1763,7 +1763,7 @@ class Deck {
       // Element-level sanitize on the same foreign-meta rule: a cue
       // is a finite in-track time or it is no cue — anything else
       // becomes null instead of NaN-ing seeks and pad titles.
-      this.cues = meta && meta.cues
+      this.cues = meta && Array.isArray(meta.cues)
         ? meta.cues.slice(0, 8).map(c => typeof c === 'number' && Number.isFinite(c) ? Math.min(Math.max(c, 0), buf.duration) : null)
         : [null, null, null, null, null, null, null, null];
       while (this.cues.length < 8) this.cues.push(null);
@@ -1811,11 +1811,11 @@ class Deck {
         // Wait for the resample BEFORE applying: a new load during the
         // await must not put A's gain on B's slider (or B's record).
         const g = await mono;
-        if (!live()) return;
+        if (!live()) return null;
         this.applyAutoGain(g);
         this.tagLib({ gain: +this.gainEl.value });   // first write — next load reads it back
       }
-      if (!live()) return;
+      if (!live()) return null;
       if (meta && Number.isFinite(meta.bpm) && meta.bpm > 0) {
         // Cached analysis from the library — instant, no recompute.
         // Foreign meta is sanitized where consumed (ADR-0367): a bad
@@ -1825,7 +1825,14 @@ class Deck {
         this.bpmEl.textContent = this.grid.bpm.toFixed(1);
         this._effBpm();
         this._syncDelay();
-        this.key = (meta.key && typeof meta.key === 'object') ? meta.key : null;
+        const k = meta.key;
+        const keyRoot = k && typeof k.name === 'string' ? k.name.replace(/m$/, '') : '';
+        const keyPc = k && Number.isInteger(k.num) ? ((k.num - 8 + 12) % 12) * 7 % 12 : -1;
+        const keyExpected = keyPc >= 0 && (k.letter === 'A' || k.letter === 'B')
+          ? NOTE_NAMES[(k.letter === 'A' ? (keyPc + 9) % 12 : keyPc)] : '';
+        this.key = k && typeof k === 'object' && Number.isInteger(k.num) && k.num >= 1 && k.num <= 12
+          && (k.letter === 'A' || k.letter === 'B') && keyRoot === keyExpected
+          && ((k.letter === 'A') === k.name.endsWith('m')) ? k : null;
         this.refreshKey();
         if (this.partner) this.partner.refreshKey();
       } else {
@@ -1859,9 +1866,11 @@ class Deck {
         : Library.addFromFile(fileObj, buf.duration)
             .then(id => { if (this.buffer) this.libId = id; return id; })
             .catch(err => { console.warn('library save failed:', err); return null; });
+      return true;
     } catch (err) {
       console.error(err);
       this.status('Could not decode this file.');
+      return false;
     }
   }
 
@@ -3884,12 +3893,13 @@ const Library = {
     if (!id) return;
     return this._mutate(async () => {
       const rec = await this.get(id);
-      if (!rec) return;
+      if (!rec) return false;
       Object.assign(rec, patch);
       rec.updated_at = Date.now();
       rec.version++;
       await this.put(rec);
       renderLibrary();
+      return true;
     });
   },
   async bump(id, field) {
@@ -4110,7 +4120,10 @@ async function renderLibrary() {
   const seq = ++libSeq;
   const rowsEl = document.getElementById('lib-rows');
   let rows;
-  try { rows = (await Library.all()).filter(t => !t.deleted_at && t.pad == null).sort((a, b) => b.updated_at - a.updated_at); }
+  try {
+    const rowTime = t => Number.isFinite(t.updated_at) ? t.updated_at : 0;
+    rows = (await Library.all()).filter(t => !t.deleted_at && t.pad == null).sort((a, b) => rowTime(b) - rowTime(a));
+  }
   catch (_) { Library.fail(); return; }
   if (seq !== libSeq) return;   // a newer render superseded this one
   // Up-next under auto-mix: the row continuous auto-mix will load
@@ -4128,7 +4141,7 @@ async function renderLibrary() {
     }
   }
   const q = libQuery.trim().toLowerCase();
-  if (q) rows = rows.filter(t => (t.name || '').toLowerCase().includes(q));
+  if (q) rows = rows.filter(t => (typeof t.name === 'string' ? t.name : '').toLowerCase().includes(q));
   if (!rows.length) {
     rowsEl.innerHTML = `<p class="muted">${q ? 'No tracks match.' : 'Tracks you load are saved here for instant reload.'}</p>`;
     return;
@@ -4141,7 +4154,7 @@ async function renderLibrary() {
       && harmonic(d.effKey ? d.effKey() : d.key, t.key))
     .map(([name]) => name);
   rowsEl.innerHTML = rows.map((t, i) => { const f = fit(t);
-    const nC = (t.cues || []).filter(c => c != null).length;
+    const nC = (Array.isArray(t.cues) ? t.cues : []).filter(c => c != null).length;
     const prep = nC || t.loop || t.plays ? ` <span class="prep" title="Saved prep / plays">${nC ? '⚑' + nC : ''}${t.loop ? ' ∞' : ''}${t.plays ? ' ×' + t.plays : ''}</span>` : '';
     const onDeck = t.id === deckA.libId ? ' onA' : t.id === deckB.libId ? ' onB' : '';
     return `<div class="lib-row${i === libSel ? ' sel' : ''}${f.length ? ' fit' : ''}${onDeck}${t.plays ? ' played' : ''}${t.id === upnextId ? ' upnext' : ''}" data-id="${t.id}" draggable="true">
@@ -5015,6 +5028,7 @@ async function autoNext(vacated, playing) {
     if (!rows.length) { vacated.status('Library empty — auto-mix stops.'); return false; }
     const excluded = new Set();
     let rejected = 0;
+    let failed = 0;
     for (let attempt = 0; attempt < rows.length; attempt++) {
       const { pick, reason } = autoMixPick(rows, playing, vacated.libId, excluded);
       if (!pick) break;
@@ -5026,12 +5040,26 @@ async function autoNext(vacated, playing) {
           ' — beat offset ' + Math.abs(gate.offsetMs).toFixed(1) + ' ms; replanning.');
         continue;
       }
-      await Library.loadInto(vacated, pick.id, gate.buffer ? { decodedBuffer: gate.buffer } : null);
+      const loaded = await Library.loadInto(vacated, pick.id, gate.buffer ? { decodedBuffer: gate.buffer } : null);
+      if (loaded === null) {
+        vacated.status('Auto-load interrupted.');
+        return false;
+      }
+      if (loaded !== true) {
+        excluded.add(pick.id);
+        failed++;
+        vacated.status('Auto-load skipped ' + (pick.name || 'track') + ' — audio would not load; replanning.');
+        continue;
+      }
       vacated.status('Auto-load: ' + (pick.name || 'track') + ' — ' + reason +
-        (gate.measured ? ' · gate ' + Math.abs(gate.offsetMs).toFixed(1) + ' ms' : ''));
+        (gate.measured ? ' · gate ' + Math.abs(gate.offsetMs).toFixed(1) + ' ms' : '') +
+        (failed ? ' · skipped ' + failed + ' unloadable' : ''));
       return true;
     }
-    vacated.status('No next track available' + (rejected ? ' — ' + rejected + ' rejected by transition gate.' : '.'));
+    const unavailable = [];
+    if (rejected) unavailable.push(rejected + ' rejected by transition gate');
+    if (failed) unavailable.push(failed + ' failed to load');
+    vacated.status('No next track available' + (unavailable.length ? ' — ' + unavailable.join(' · ') + '.' : '.'));
     return false;
   } catch (err) {
     console.warn('autoNext failed:', err);
@@ -5639,11 +5667,16 @@ libDropEl.addEventListener('drop', async e => {
   const files = [...(e.dataTransfer.files || [])]
     .filter(f => (f.type || '').startsWith('audio') || /\.(mp3|wav|ogg|ogm|flac|m4a|aac|aiff?|webm)$/i.test(f.name));
   if (!files.length) return;
-  let n = 0;
+  let n = 0, failed = 0;
   for (const f of files) {
-    try { await Library.addFromFile(f, await libDurOf(f)); n++; } catch (_) {}
+    try {
+      const id = await Library.addFromFile(f, await libDurOf(f));
+      if (id == null) failed++;
+      else n++;
+    } catch (_) { failed++; }
   }
-  deckA.status('added ' + n + ' track' + (n === 1 ? '' : 's') + ' to library');
+  deckA.status('added ' + n + (failed ? ' of ' + files.length : '') + ' track' + (n === 1 && !failed ? '' : 's') + ' to library' +
+    (failed ? ' · ' + failed + ' failed' : ''));
 });
 libImpFile.addEventListener('change', async () => {
   const f = libImpFile.files[0];
@@ -5654,15 +5687,18 @@ libImpFile.addEventListener('change', async () => {
   if (!Array.isArray(data)) { deckA.status('import: not a library file'); return; }
   if (data.length > 2000) { deckA.status('import: too many records (2000 max)'); return; }
   const rows = (await Library.all()).filter(t => !t.deleted_at && t.pad == null);
-  let n = 0;
+  let n = 0, invalid = 0, unmatched = 0, writeFailed = 0;
   for (const e of data) {
     // Entries can be null/scalars in a hand-edited or hostile file —
     // e.hash on null throws and would abort the import mid-loop with
     // a partial tag write and no status.
-    if (!e || typeof e !== 'object') continue;
-    const rec = (e.hash && rows.find(t => t.hash === e.hash))
-             || rows.find(t => t.name === e.name && t.size === e.size);
-    if (!rec) continue;   // audio not loaded here — nothing to tag
+    if (!e || typeof e !== 'object' || Array.isArray(e)) { invalid++; continue; }
+    const hasHash = typeof e.hash === 'string' && e.hash.length > 0;
+    const hasNameSize = typeof e.name === 'string' && typeof e.size === 'number' && Number.isFinite(e.size) && e.size >= 0;
+    if (!hasHash && !hasNameSize) { invalid++; continue; }
+    const rec = (hasHash && rows.find(t => t.hash === e.hash))
+             || (hasNameSize && rows.find(t => t.name === e.name && t.size === e.size));
+    if (!rec) { unmatched++; continue; }   // audio not loaded here — nothing to tag
     // Type-validate per field: a wrong-typed value (cues:"x") would
     // write into the record and corrupt loadInto's meta reads.
     const patch = {};
@@ -5686,12 +5722,21 @@ libImpFile.addEventListener('change', async () => {
       else if (Array.isArray(e[k]) && e[k].length === 2 && Number.isFinite(e[k][0]) && Number.isFinite(e[k][1]) && e[k][1] > e[k][0]) patch[k] = e[k];
     }
     if (Array.isArray(e.cues)) patch.cues = e.cues.slice(0, 8).map(c => typeof c === 'number' && Number.isFinite(c) ? c : null);
-    if (Object.keys(patch).length) { await Library.tag(rec.id, patch); n++; }
+    if (Object.keys(patch).length) {
+      if (await Library.tag(rec.id, patch)) n++;
+      else writeFailed++;
+    }
+    else invalid++;
   }
   // Report the outcome like every other honest status — the old
   // silent finish left "did that file even parse?" unknowable.
-  deckA.status(n ? 'imported ' + n + ' record' + (n === 1 ? '' : 's')
-                 : 'import: no matching tracks');
+  const importDetails = [];
+  if (invalid) importDetails.push('skipped ' + invalid + ' invalid record' + (invalid === 1 ? '' : 's'));
+  if (unmatched) importDetails.push(unmatched + ' without matching audio');
+  if (writeFailed) importDetails.push(writeFailed + ' record write' + (writeFailed === 1 ? '' : 's') + ' failed');
+  const importSummary = n ? 'imported ' + n + ' record' + (n === 1 ? '' : 's')
+                          : (importDetails.length ? 'import: no records imported' : 'import: no matching tracks');
+  deckA.status(importSummary + (importDetails.length ? ' · ' + importDetails.join(' · ') : ''));
 });
 
 // Controls are primary-button only: a context menu opened by a

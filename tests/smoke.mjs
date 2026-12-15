@@ -759,6 +759,82 @@ const r = await page.evaluate(async () => {
     && b0.start === 0 && b0.end === 3
     && b2.start === 0 && b2.end === 35;
 
+  const renderTag = Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+  const renderGoodName = 'render-good-' + renderTag + '.wav';
+  const renderBadName = 'render-bad-cues-' + renderTag + '.wav';
+  const renderGoodId = await Library.put({
+    created_at: 1, updated_at: 1, deleted_at: null, version: 1,
+    name: renderGoodName, size: 1,
+  });
+  const renderBadFile = new File([mk(1)], renderBadName, { type: 'audio/wav' });
+  const renderBadId = await Library.put({
+    created_at: 1, updated_at: 2, deleted_at: null, version: 1,
+    name: renderBadName, size: renderBadFile.size, type: renderBadFile.type,
+    blob: renderBadFile, duration: 1, bpm: 120, beatOff: 0, gain: 0.5,
+    cues: 'not-an-array', key: { num: 'bad', letter: 'Z', name: {} },
+  });
+  let renderBadError = null;
+  try { await renderLibrary(); } catch (e) { renderBadError = e && e.message; }
+  const renderText = document.getElementById('lib-rows').textContent;
+  out.libraryRenderIsolatesBadCues = !renderBadError &&
+    renderText.includes(renderGoodName) && renderText.includes(renderBadName);
+  const renderBadNameId = await Library.put({
+    created_at: 1, updated_at: 3, deleted_at: null, version: 1,
+    name: 12345, size: 1,
+  });
+  libQuery = 'render-good';
+  let renderFilterError = null;
+  try { await renderLibrary(); } catch (e) { renderFilterError = e && e.message; }
+  const renderFilterText = document.getElementById('lib-rows').textContent;
+  out.libraryRenderFilterIsolatesBadName = !renderFilterError &&
+    renderFilterText.includes(renderGoodName) && !renderFilterText.includes('12345');
+  libQuery = '';
+  await renderLibrary();
+  await Library.remove(renderBadNameId);
+  await Library.loadInto(deckA, renderBadId);
+  out.libraryLoadIgnoresBadCues = deckA.libId === renderBadId && !!deckA.buffer &&
+    Array.isArray(deckA.cues) && deckA.cues.length === 8 && deckA.cues.every(c => c === null);
+  out.libraryLoadIgnoresBadKey = deckA.key === null;
+  await Library.tag(renderBadId, { key: { num: 8, letter: 'A', name: 'Cm' } });
+  deckA.eject();
+  await Library.loadInto(deckA, renderBadId);
+  out.libraryLoadDropsInconsistentKey = deckA.key === null;
+  deckA.eject();
+  await Library.remove(renderBadId); await Library.remove(renderGoodId);
+
+  const dropTag = Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+  const dropBytes = seed => {
+    const b = new Uint8Array(64);
+    for (let i = 0; i < b.length; i++) b[i] = (i * 31 + seed) % 251;
+    return b;
+  };
+  const oldLibraryPut = Library.put;
+  Library.put = async function(rec) {
+    if ((rec.name || '').includes('drop-bad')) throw new Error('injected store failure');
+    return oldLibraryPut.call(this, rec);
+  };
+  const dropDt = new DataTransfer();
+  dropDt.items.add(new File([dropBytes(11)], 'drop-good-a-' + dropTag + '.wav', { type: 'audio/wav' }));
+  dropDt.items.add(new File([dropBytes(23)], 'drop-bad-' + dropTag + '.wav', { type: 'audio/wav' }));
+  dropDt.items.add(new File([dropBytes(37)], 'drop-good-b-' + dropTag + '.wav', { type: 'audio/wav' }));
+  const dropEv = new Event('drop', { bubbles: true, cancelable: true });
+  Object.defineProperty(dropEv, 'dataTransfer', { value: dropDt });
+  try {
+    document.querySelector('.library').dispatchEvent(dropEv);
+    for (let i = 0; i < 30; i++) {
+      await new Promise(r => setTimeout(r, 100));
+      if (deckA.statusEl.textContent.includes('failed')) break;
+    }
+  } finally {
+    Library.put = oldLibraryPut;
+  }
+  const dropRowsNow = (await Library.all()).filter(t => !t.deleted_at && (t.name || '').includes(dropTag));
+  out.libraryDropReportsPartialFailure =
+    deckA.statusEl.textContent === 'added 2 of 3 tracks to library · 1 failed' &&
+    dropRowsNow.length === 2 &&
+    dropRowsNow.every(t => t.name.includes('drop-good'));
+  for (const t of dropRowsNow) await Library.remove(t.id);
+
   // Library import keeps the Camelot key object export writes —
   // a string-typed check dropped every exported key (ADR-0416).
   const impA = await Library.addFromFile(new File([new Uint8Array(16)], 'impA.wav'), 1);
@@ -867,6 +943,38 @@ const r = await page.evaluate(async () => {
   }
   out.importOverCapRejected = !!(recA && recA.bpm === 125 &&
     deckA.statusEl.textContent.includes('too many') && deckA.statusEl.textContent.includes('2000'));
+
+  const partialImportRows = [
+    { name: 'impA.wav', size: 16, bpm: 126 },
+    { name: 'impB.wav', size: 24, bpm: 127 },
+    null,
+    'wrong-shape',
+    { size: 44 },
+    { name: 'impA.wav', size: 16, bpm: -1, cues: 'wrong-shape' },
+    { name: 'imp-absent.wav', size: 99, bpm: 122 },
+  ];
+  const partialImportDt = new DataTransfer();
+  partialImportDt.items.add(new File([JSON.stringify(partialImportRows)], 'lib-partial.json', { type: 'application/json' }));
+  libImpFile.files = partialImportDt.files;
+  const oldImportPut = Library.put;
+  Library.put = async function(rec) {
+    if (rec.id === impA) throw new Error('injected import write failure');
+    return oldImportPut.call(this, rec);
+  };
+  try {
+    libImpFile.dispatchEvent(new Event('change'));
+    for (let i = 0; i < 30; i++) {
+      await new Promise(r => setTimeout(r, 100));
+      if (deckA.statusEl.textContent.includes('1 record write failed')) break;
+    }
+  } finally {
+    Library.put = oldImportPut;
+  }
+  const partialRowsNow = await Library.all();
+  recA = partialRowsNow.find(t => t.id === impA);
+  recB = partialRowsNow.find(t => t.id === impB);
+  out.importReportsPartialFailure = !!(recA && recA.bpm === 125 && recB && recB.bpm === 127 &&
+    deckA.statusEl.textContent === 'imported 1 record · skipped 4 invalid records · 1 without matching audio · 1 record write failed');
   await Library.remove(impA); await Library.remove(impB); await Library.remove(impC);
 
   const clickTrack = (shift, scale = 1) => {
@@ -1063,6 +1171,39 @@ const r = await page.evaluate(async () => {
     if (!row.deleted_at && row.pad == null) await Library.remove(row.id);
   const clickCurrent = clickTrack(0, 0.9);
   const gateFile = (buf, name) => new File([bufToWav(buf)], name, { type: 'audio/wav' });
+
+  const autoSkipGoodId = await Library.addFromFile(gateFile(clickAligned, 'auto-skip-good.wav'), 9);
+  const autoSkipBadId = await Library.put({
+    created_at: 1, updated_at: 9000, deleted_at: null, version: 1,
+    name: 'auto-skip-bad.wav', size: 8, type: 'audio/wav', duration: 1,
+    blob: new Blob([new Uint8Array(8)], { type: 'audio/wav' }),
+  });
+  await Library._mutate(async () => {
+    const rec = await Library.get(autoSkipGoodId);
+    rec.bpm = 120; rec.beatOff = 0; rec.gain = 0.5; rec.key = gateKey; rec.updated_at = 8000;
+    await Library.put(rec);
+  });
+  deckA.eject();
+  deckA.status('');
+  const autoSkipRet = await autoNext(deckA, { libId: -999, buffer: null, grid: null, key: null, tempoRange: 0.16, st: 0 });
+  const autoSkipStatus = deckA.statusEl.textContent;
+  out.autoNextSkipsUnloadable = autoSkipRet === true && deckA.libId === autoSkipGoodId &&
+    !!deckA.buffer && autoSkipStatus.includes('Auto-load: auto-skip-good.wav') &&
+    autoSkipStatus.includes('skipped 1 unloadable');
+  deckA.eject();
+  await Library.remove(autoSkipBadId); await Library.remove(autoSkipGoodId);
+
+  const autoOnlyBadId = await Library.put({
+    created_at: 1, updated_at: 9000, deleted_at: null, version: 1,
+    name: 'auto-only-bad.wav', size: 8, type: 'audio/wav', duration: 1,
+    blob: new Blob([new Uint8Array(8)], { type: 'audio/wav' }),
+  });
+  deckA.status('');
+  const autoOnlyBadRet = await autoNext(deckA, { libId: -999, buffer: null, grid: null, key: null, tempoRange: 0.16, st: 0 });
+  out.autoNextReportsAllUnloadable = autoOnlyBadRet === false &&
+    deckA.statusEl.textContent === 'No next track available — 1 failed to load.';
+  await Library.remove(autoOnlyBadId);
+
   const gateGoodId = await Library.addFromFile(gateFile(clickAligned, 'gate-good.wav'), 9);
   const gateBadId = await Library.addFromFile(gateFile(clickLate, 'gate-bad.wav'), 9);
   const gateCurrentId = await Library.addFromFile(gateFile(clickCurrent, 'gate-current.wav'), 9);
