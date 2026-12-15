@@ -10,6 +10,7 @@
 - 回帰テストを `tests/smoke.mjs` に追加。
 - 最終検証: `CDP_URL=http://127.0.0.1:9222 node tests/smoke.mjs` で 110/110 assertions 合格、pageErrors 0/0。`git diff --check` 合格。
 - REPORT.md 作成。
+- 実装・レポート・チェックポイントをコミット。
 
 ## 是正前プローブ記録
 - metadata import: 入力行5件のうち適用1件でも `imported 1 record` のみ。null/scalar の不正行は件数も理由も出ない。
@@ -20,4 +21,4 @@
 - setlog restore: 不正 entry は捨てられ、正常 entry 2件だけ復元される。全体停止や誤った成功件数表示はなし。変更なし。
 
 ## 残り
-- コミットと push のみ。
+- なし。
