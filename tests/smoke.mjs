@@ -568,6 +568,54 @@ const r = await page.evaluate(async () => {
     smpPadLabel('1234567') === '123456' &&
     smpPadLabel('kick') === 'kick';
 
+  for (const row of await Library.all())
+    if (row.pad != null && !row.deleted_at) await Library.remove(row.id);
+  const padPcm = (ch, n, fill) => {
+    const pcm = new Float32Array(ch * n);
+    for (let c = 0; c < ch; c++)
+      for (let i = 0; i < n; i++) pcm[c * n + i] = fill ? fill(c, i) : 0.1;
+    return new Blob([pcm]);
+  };
+  const padNow = Date.now();
+  const putPad = patch => Library.put({
+    created_at: padNow, updated_at: padNow, deleted_at: null, version: 1,
+    gain: 1, start: 0, ...patch,
+  });
+  const padBadSrId = await putPad({ pad: 0, name: 'bad-sr', padCh: 1, padSr: 1, blob: padPcm(1, 16) });
+  const padNormId = await putPad({ pad: 1, name: 'norm', padCh: 1, padSr: 44100, blob: padPcm(1, 16), gain: NaN, start: -5 });
+  const padBadChId = await putPad({ pad: 2, name: 'bad-ch', padCh: 1.5, padSr: 44100, blob: padPcm(1, 16) });
+  const padGoodId = await putPad({
+    pad: 3, name: 'good', padCh: 2, padSr: 44100,
+    blob: padPcm(2, 32, c => c === 0 ? 0.5 : -0.5), gain: 0.7, start: 0.2,
+  });
+  const resetPadSurface = () => {
+    for (let i = 0; i < 4; i++) {
+      smpSlots[i] = null;
+      const b = smpPadsEl.children[i];
+      b.textContent = '+';
+      b.classList.remove('set', 'on');
+      b.title = SMP_EMPTY_TITLE;
+    }
+  };
+  resetPadSurface();
+  await padsRestore();
+  const padGood = smpSlots[3];
+  out.padsRestoreIsolatesBad = !smpSlots[0] && !smpSlots[2] && !!(smpSlots[1] && padGood);
+  out.padsRestoreGoodIntact = !!(padGood && padGood.buf &&
+    padGood.buf.numberOfChannels === 2 && padGood.buf.length === 32 &&
+    padGood.buf.sampleRate === 44100 &&
+    padGood.buf.getChannelData(0)[0] === 0.5 &&
+    padGood.buf.getChannelData(1)[0] === -0.5 &&
+    padGood.name === 'good' && padGood.gain === 0.7 && padGood.start === 0.2 &&
+    padGood.padRecId === padGoodId &&
+    smpPadsEl.children[3].textContent === 'good' &&
+    smpPadsEl.children[3].classList.contains('set') &&
+    smpPadsEl.children[3].title === smpPadTitle('good'));
+  out.padsRestoreNormalizesTrim = !!(smpSlots[1] &&
+    smpSlots[1].gain === 1 && smpSlots[1].start === 0);
+  for (const id of [padBadSrId, padNormId, padBadChId, padGoodId]) await Library.remove(id);
+  resetPadSurface();
+
   // Session persistence: sessSave() serializes the mixer surface into
   // acro-session — a reload restores every control (ADR-0158/0290).
   sessSave();
