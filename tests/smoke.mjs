@@ -613,7 +613,15 @@ const r = await page.evaluate(async () => {
     smpPadsEl.children[3].title === smpPadTitle('good'));
   out.padsRestoreNormalizesTrim = !!(smpSlots[1] &&
     smpSlots[1].gain === 1 && smpSlots[1].start === 0);
-  for (const id of [padBadSrId, padNormId, padBadChId, padGoodId]) await Library.remove(id);
+  for (const id of [padBadSrId, padNormId, padBadChId]) await Library.remove(id);
+  resetPadSurface();
+  const padHighId = await putPad({ pad: 0, name: 'gain-high', padCh: 1, padSr: 44100, blob: padPcm(1, 16), gain: 1000 });
+  const padLowId = await putPad({ pad: 1, name: 'gain-low', padCh: 1, padSr: 44100, blob: padPcm(1, 16), gain: -5 });
+  await padsRestore();
+  out.padsRestoreClampsGain = !!(smpSlots[0] && smpSlots[0].gain === 1.5 &&
+    smpSlots[1] && smpSlots[1].gain === 0.1 &&
+    !smpSlots[2] && smpSlots[3] && smpSlots[3].gain === 0.7);
+  for (const id of [padHighId, padLowId, padGoodId]) await Library.remove(id);
   resetPadSurface();
 
   // Session persistence: sessSave() serializes the mixer surface into
