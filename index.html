@@ -727,6 +727,8 @@ function fmt(t) {
   return m + ':' + String(s).padStart(2, '0');
 }
 
+const validWriterBpm = v => Number.isFinite(v) && v > 30 && v <= 400;
+
 // ----- Deck -----
 class Deck {
   constructor(root, side) {
@@ -1816,7 +1818,7 @@ class Deck {
         this.tagLib({ gain: +this.gainEl.value });   // first write — next load reads it back
       }
       if (!live()) return null;
-      if (meta && Number.isFinite(meta.bpm) && meta.bpm > 0) {
+      if (meta && validWriterBpm(meta.bpm)) {
         // Cached analysis from the library — instant, no recompute.
         // Foreign meta is sanitized where consumed (ADR-0367): a bad
         // bpm would hand NaN/negative beat lengths to sync, loop math
@@ -5705,7 +5707,7 @@ libImpFile.addEventListener('change', async () => {
     const patch = {};
     for (const k of ['duration', 'beatOff', 'cueIn'])
       if (typeof e[k] === 'number' && Number.isFinite(e[k]) && e[k] >= 0) patch[k] = e[k];
-    if (typeof e.bpm === 'number' && Number.isFinite(e.bpm) && e.bpm > 0) patch.bpm = e.bpm;
+    if (validWriterBpm(e.bpm)) patch.bpm = e.bpm;
     if (typeof e.gain === 'number' && Number.isFinite(e.gain) && e.gain >= 0 && e.gain <= 1) patch.gain = e.gain;
     if (e.stem === 'off' || e.stem === 'voc' || e.stem === 'inst') patch.stem = e.stem;
     // key is the {num, letter, name} object estimateKey() stores and

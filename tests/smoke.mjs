@@ -922,6 +922,47 @@ const r = await page.evaluate(async () => {
     recGoodDomain.loop[0] === 1 && recGoodDomain.loop[1] === 2 && recGoodDomain.stem === 'voc');
   await Library.remove(impBadDomain); await Library.remove(impGoodDomain);
 
+  const bpmDomainTag = Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+  const bpmRowsSeed = [
+    ['high', 1e9], ['low', 30], ['manual-edge', 30.5], ['tap-edge', 400],
+  ];
+  const bpmIds = {};
+  for (const [label] of bpmRowsSeed) {
+    const name = 'imp-bpm-' + label + '-' + bpmDomainTag + '.wav';
+    const wav = mk(1);
+    new Uint8Array(wav)[100] = label.length * 37 % 251;
+    bpmIds[label] = await Library.addFromFile(new File([wav], name, { type: 'audio/wav' }), 1);
+  }
+  const bpmSize = (await Library.all()).find(t => t.id === bpmIds.high).size;
+  const bpmImportRows = bpmRowsSeed.map(([label, bpm]) => ({
+    name: 'imp-bpm-' + label + '-' + bpmDomainTag + '.wav', size: bpmSize, bpm,
+  }));
+  const bpmDt = new DataTransfer();
+  bpmDt.items.add(new File([JSON.stringify(bpmImportRows)], 'lib-bpm-domain.json', { type: 'application/json' }));
+  libImpFile.files = bpmDt.files;
+  libImpFile.dispatchEvent(new Event('change'));
+  for (let i = 0; i < 40; i++) {
+    await new Promise(r => setTimeout(r, 100));
+    if (deckA.statusEl.textContent === 'imported 2 records · skipped 2 invalid records') break;
+  }
+  const bpmRowsNow = await Library.all();
+  const bpmRec = label => bpmRowsNow.find(t => t.id === bpmIds[label]);
+  out.importBpmWriterDomain = !!(bpmRec('high') && bpmRec('high').bpm === undefined &&
+    bpmRec('low') && bpmRec('low').bpm === undefined &&
+    bpmRec('manual-edge') && bpmRec('manual-edge').bpm === 30.5 &&
+    bpmRec('tap-edge') && bpmRec('tap-edge').bpm === 400 &&
+    deckA.statusEl.textContent === 'imported 2 records · skipped 2 invalid records');
+
+  await Library.tag(bpmIds.high, { bpm: 1e9, gain: 1 });
+  await Library.loadInto(deckA, bpmIds.high);
+  out.libraryLoadDropsOutOfRangeBpm = deckA.grid === null;
+  deckA.eject();
+  await Library.tag(bpmIds['tap-edge'], { bpm: 400, gain: 1 });
+  await Library.loadInto(deckA, bpmIds['tap-edge']);
+  out.libraryLoadKeepsWriterBpmEdge = !!(deckA.grid && deckA.grid.bpm === 400);
+  deckA.eject();
+  for (const [, id] of Object.entries(bpmIds)) await Library.remove(id);
+
   // Library import is capped like the setlog (2,000 records): exactly
   // 2,000 still imports, 2,001 is rejected with an explicit status and
   // writes nothing.
