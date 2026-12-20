@@ -1001,6 +1001,15 @@ const r = await page.evaluate(async () => {
   out.libraryPreviewKeepsValidCueIn = !previewCueError && previewId === bpmIds.high && !!previewSrc;
   killAllPreviews();
 
+  await Library.tag(bpmIds.high, { stem: 'bogus-mode', bpm: 124, beatOff: 0, gain: 1 });
+  await Library.loadInto(deckA, bpmIds.high);
+  out.libraryLoadDropsOutOfRangeStem = deckA.stemSel.value === 'off' &&
+    deckA.stemSel.selectedIndex >= 0 && deckSnap(deckA).meta.stem === 'off';
+  deckA.eject();
+  await Library.tag(bpmIds['manual-edge'], { stem: 'voc', bpm: 124, beatOff: 0, gain: 1 });
+  await Library.loadInto(deckA, bpmIds['manual-edge']);
+  out.libraryLoadKeepsWriterStem = deckA.stemSel.value === 'voc';
+  deckA.eject();
   for (const [, id] of Object.entries(bpmIds)) await Library.remove(id);
 
   // Library import is capped like the setlog (2,000 records): exactly
