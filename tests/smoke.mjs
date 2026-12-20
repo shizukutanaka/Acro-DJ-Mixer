@@ -961,6 +961,46 @@ const r = await page.evaluate(async () => {
   await Library.loadInto(deckA, bpmIds['tap-edge']);
   out.libraryLoadKeepsWriterBpmEdge = !!(deckA.grid && deckA.grid.bpm === 400);
   deckA.eject();
+
+  const loopMemImportDt = new DataTransfer();
+  loopMemImportDt.items.add(new File([JSON.stringify([
+    { name: 'imp-bpm-low-' + bpmDomainTag + '.wav', size: bpmSize, mem1: [-0.5, 0.5], mem2: [0, 0.5] },
+  ])], 'lib-loopmem-domain.json', { type: 'application/json' }));
+  libImpFile.files = loopMemImportDt.files;
+  libImpFile.dispatchEvent(new Event('change'));
+  for (let i = 0; i < 40; i++) {
+    await new Promise(r => setTimeout(r, 100));
+    if (deckA.statusEl.textContent === 'imported 1 record') break;
+  }
+  const loopMemImpRec = (await Library.all()).find(t => t.id === bpmIds.low);
+  out.importLoopMemoryDropsNegativeStart = !!(loopMemImpRec && loopMemImpRec.mem1 === undefined &&
+    Array.isArray(loopMemImpRec.mem2) && loopMemImpRec.mem2[0] === 0 && loopMemImpRec.mem2[1] === 0.5);
+
+  await Library.tag(bpmIds.high, { mem1: [-0.5, 0.5], mem2: null, bpm: 120, beatOff: 0, gain: 1 });
+  await Library.loadInto(deckA, bpmIds.high);
+  out.libraryLoadDropsNegativeLoopMemory = deckA._loopMem === null;
+  deckA.reloop();
+  out.negativeLoopMemoryDoesNotArm = !deckA.loopOn;
+  deckA.reloop([-0.5, 0.5]);
+  out.reloopRejectsNegativeStart = !deckA.loopOn;
+  deckA.eject();
+  await Library.tag(bpmIds['manual-edge'], { mem1: [0, 0.5], mem2: [0, 1], bpm: 120, beatOff: 0, gain: 1 });
+  await Library.loadInto(deckA, bpmIds['manual-edge']);
+  out.libraryLoadKeepsInTrackLoopMemory = !!(deckA._loopMem && deckA._loopMem[0] === 0 && deckA._loopMem[1] === 0.5 &&
+    deckA._loopMem2 && deckA._loopMem2[0] === 0 && deckA._loopMem2[1] === 1);
+  deckA.eject();
+
+  await Library.tag(bpmIds.high, { cueIn: -0.1 });
+  let previewCueError = null;
+  try { await previewTrack(bpmIds.high); } catch (err) { previewCueError = err; }
+  out.libraryPreviewSanitizesForeignCueIn = !previewCueError && previewId === bpmIds.high && !!previewSrc;
+  killAllPreviews();
+  await Library.tag(bpmIds.high, { cueIn: 0.2 });
+  previewCueError = null;
+  try { await previewTrack(bpmIds.high); } catch (err) { previewCueError = err; }
+  out.libraryPreviewKeepsValidCueIn = !previewCueError && previewId === bpmIds.high && !!previewSrc;
+  killAllPreviews();
+
   for (const [, id] of Object.entries(bpmIds)) await Library.remove(id);
 
   // Library import is capped like the setlog (2,000 records): exactly

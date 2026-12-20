@@ -728,6 +728,8 @@ function fmt(t) {
 }
 
 const validWriterBpm = v => Number.isFinite(v) && v > 30 && v <= 400;
+const saneTrackTime = (v, duration) => typeof v === 'number' && Number.isFinite(v)
+  ? Math.min(Math.max(v, 0), duration) : null;
 
 // ----- Deck -----
 class Deck {
@@ -1729,8 +1731,8 @@ class Deck {
       // Foreign meta (imports) is sanitized at the consumer: only a
       // finite in-track time can become the cue point — a string or
       // out-of-range value would poison every seek that reads it.
-      if (meta && typeof meta.cueIn === 'number' && Number.isFinite(meta.cueIn))
-        this.cueIn = Math.min(Math.max(meta.cueIn, 0), buf.duration);
+      const metaCueIn = meta ? saneTrackTime(meta.cueIn, buf.duration) : null;
+      if (metaCueIn != null) this.cueIn = metaCueIn;
       this.offset = this.cueIn;
       if (this.engine === 'worklet' && this.cueIn > 0)
         this.node.port.postMessage({ type: 'seek', pos: Math.round(this.cueIn * buf.sampleRate) });
@@ -1778,9 +1780,10 @@ class Deck {
       });
       // Destructured below — keep it a [start, end] pair or null so a
       // scalar/object `meta.loop` can't throw inside load(). Loop memory
-      // slots share the stricter rule: a pair of finite times with end
-      // after start — a reversed or partial slot can't re-enter.
-      const sanePair = m => Array.isArray(m) && Number.isFinite(m[0]) && Number.isFinite(m[1]) && m[1] > m[0] ? m : null;
+      // slots share the stricter rule: a pair of finite in-track times
+      // with end after start — a reversed, negative or partial slot can't re-enter.
+      const sanePair = m => Array.isArray(m) && Number.isFinite(m[0]) && Number.isFinite(m[1])
+        && m[0] >= 0 && m[1] > m[0] && m[1] <= buf.duration ? m : null;
       this._savedLoop = meta && Array.isArray(meta.loop) ? meta.loop : null;
       this._loopMem = meta && sanePair(meta.mem1) ? meta.mem1 : null;
       this._loopMem2 = meta && sanePair(meta.mem2) ? meta.mem2 : null;
@@ -3272,7 +3275,7 @@ class Deck {
   reloop(mem = this._loopMem || this._loopMem2 || this._prevLoop) {
     if (this.loopOn || !mem || !this.buffer) return;
     const [st, en] = mem;
-    if (!(en > st) || en > this.buffer.duration) return;   // degenerate or past-end regions can't re-enter
+    if (!(en > st) || st < 0 || en > this.buffer.duration) return;   // degenerate or out-of-track regions can't re-enter
     this.loopStart = st; this.loopEnd = en; this.loopOn = true;
     // Same slip bookkeeping as a fresh arm — exit dead-reckons from
     // THIS entry, not the stale _loopT the previous loop left behind.
@@ -4055,7 +4058,8 @@ async function previewTrack(id) {
   src.onended = () => { if (previewSrc === src) { src.disconnect(); previewSrc = null; previewId = null; if (previewGain) { previewGain.disconnect(); previewGain = null; } prevMark(); } };
   // Audition from the cue point like a deck's auto-cue — the lead-in
   // silence isn't what you're previewing.
-  previewSrc.start(0, rec.cueIn || 0);
+  const previewCue = saneTrackTime(rec.cueIn, buf.duration) ?? 0;
+  previewSrc.start(0, previewCue);
   previewId = id;
   prevMark();
 }
@@ -5722,7 +5726,7 @@ libImpFile.addEventListener('change', async () => {
     }
     for (const k of ['loop', 'mem1', 'mem2']) {
       if (e[k] === null) patch[k] = null;
-      else if (Array.isArray(e[k]) && e[k].length === 2 && Number.isFinite(e[k][0]) && Number.isFinite(e[k][1]) && e[k][1] > e[k][0]) patch[k] = e[k];
+      else if (Array.isArray(e[k]) && e[k].length === 2 && Number.isFinite(e[k][0]) && Number.isFinite(e[k][1]) && e[k][0] >= 0 && e[k][1] > e[k][0]) patch[k] = e[k];
     }
     if (Array.isArray(e.cues)) patch.cues = e.cues.slice(0, 8).map(c => typeof c === 'number' && Number.isFinite(c) ? c : null);
     if (Object.keys(patch).length) {
