@@ -36,8 +36,9 @@ await page.addInitScript(() => {
   localStorage.setItem('acro-session', JSON.stringify({
     v: {
       xfcurve: 'bogus-curve',
-      master: 'bogus', cuemix: '999', cuevol: 0.42,
+      master: 'bogus', cuemix: '999', cuevol: '1.',
       'smp-gain': '1e999', 'smp-pitch': '-999', 'mic-gain': [1],
+      'mic-low': 0.25,
     },
     t: { splitcue: true },
     decks: {
@@ -71,11 +72,12 @@ const r = await page.evaluate(async () => {
     deckA.gainEl.value === '0.73' && deckB.faderEl.value === '0.62';
   out.sessionRangeDropsBad = document.getElementById('master').value === '0.9' &&
     document.getElementById('cuemix').value === '0' &&
+    document.getElementById('cuevol').value === '1' &&
     document.getElementById('smp-gain').value === '0.8' &&
     document.getElementById('smp-pitch').value === '1' &&
     document.getElementById('mic-gain').value === '0.9' &&
     deckB.gainEl.value === '1' && deckB.tempoEl.value === '1';
-  out.sessionRangeKeepsGood = document.getElementById('cuevol').value === '0.42';
+  out.sessionRangeKeepsGood = document.getElementById('mic-low').value === '0.25';
   const sessSel = (d, sel) => d.el.querySelector(sel);
   const sessSelOk = (d, sel, value) => {
     const el = sessSel(d, sel);

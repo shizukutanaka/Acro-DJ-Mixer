@@ -6749,7 +6749,7 @@ try {
     const selHas = (el, v2) => typeof v2 === 'string' && [...el.options].some(o => o.value === v2);
     const rangeOk = (el, v2) => {
       const n = typeof v2 === 'number' ? v2 :
-        typeof v2 === 'string' && /^-?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(v2) ? Number(v2) : NaN;
+        typeof v2 === 'string' && /^-?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(v2) ? Number(v2) : NaN;
       if (!Number.isFinite(n)) return false;
       const min = el.min === '' ? 0 : Number(el.min);
       const max = el.max === '' ? 100 : Number(el.max);
