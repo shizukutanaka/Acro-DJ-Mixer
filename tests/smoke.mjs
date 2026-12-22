@@ -34,7 +34,11 @@ await page.addInitScript(() => {
     { name: 'seed-valid-b.wav', deck: 'b', at: '2024-01-02T04:05:06.000Z' },
   ]));
   localStorage.setItem('acro-session', JSON.stringify({
-    v: { xfcurve: 'bogus-curve' },
+    v: {
+      xfcurve: 'bogus-curve',
+      master: 'bogus', cuemix: '999', cuevol: 0.42,
+      'smp-gain': '1e999', 'smp-pitch': '-999', 'mic-gain': [1],
+    },
     t: { splitcue: true },
     decks: {
       a: {
@@ -44,7 +48,7 @@ await page.addInitScript(() => {
         loopbeats: 'bogus-loopbeats',
       },
       b: {
-        fader: '0.62',
+        gain: 'bogus', fader: '0.62', tempo: '1.09',
         assign: 'thru', range: '0.08', fx: 'flange', fxbeat: '0.5',
         fxtap: 'post', stem: 'voc', loopbeats: '8',
       },
@@ -65,6 +69,13 @@ const r = await page.evaluate(async () => {
     setLog[1].at instanceof Date && setLog[1].at.toISOString() === '2024-01-02T04:05:06.000Z';
   out.sessionSectionGuard = document.getElementById('splitcue').classList.contains('on') &&
     deckA.gainEl.value === '0.73' && deckB.faderEl.value === '0.62';
+  out.sessionRangeDropsBad = document.getElementById('master').value === '0.9' &&
+    document.getElementById('cuemix').value === '0' &&
+    document.getElementById('smp-gain').value === '0.8' &&
+    document.getElementById('smp-pitch').value === '1' &&
+    document.getElementById('mic-gain').value === '0.9' &&
+    deckB.gainEl.value === '1' && deckB.tempoEl.value === '1';
+  out.sessionRangeKeepsGood = document.getElementById('cuevol').value === '0.42';
   const sessSel = (d, sel) => d.el.querySelector(sel);
   const sessSelOk = (d, sel, value) => {
     const el = sessSel(d, sel);
