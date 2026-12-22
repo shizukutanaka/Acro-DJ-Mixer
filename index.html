@@ -6747,10 +6747,19 @@ try {
     const t = asObj(saved.t) ? saved.t : {};
     const decks = asObj(saved.decks) ? saved.decks : {};
     const selHas = (el, v2) => typeof v2 === 'string' && [...el.options].some(o => o.value === v2);
+    const rangeOk = (el, v2) => {
+      const n = typeof v2 === 'number' ? v2 :
+        typeof v2 === 'string' && /^-?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(v2) ? Number(v2) : NaN;
+      if (!Number.isFinite(n)) return false;
+      const min = el.min === '' ? 0 : Number(el.min);
+      const max = el.max === '' ? 100 : Number(el.max);
+      return n >= min && n <= max;
+    };
     for (const id of ['xfader','xfcurve','master','cuemix','cuevol','cueout','smp-gain','smp-pitch','mic-gain','mic-low','mic-high']) {
       if (v[id] == null) continue;
       const el = document.getElementById(id);
       if (el.tagName === 'SELECT' && !selHas(el, v[id])) continue;
+      if (el.type === 'range' && !rangeOk(el, v[id])) continue;
       el.value = v[id];
       el.dispatchEvent(new Event(el.tagName === 'SELECT' ? 'change' : 'input'));
     }
@@ -6772,6 +6781,7 @@ try {
         if (v2 == null) return;
         const el = q(sel);
         if (el.tagName === 'SELECT' && !selHas(el, v2)) return;
+        if (el.type === 'range' && !rangeOk(el, v2)) return;
         el.value = v2;
         el.dispatchEvent(new Event(el.tagName === 'SELECT' ? 'change' : 'input'));
       };
